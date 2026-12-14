@@ -1,0 +1,15 @@
+# BEST1700 application processor of the RayNeo iO, as an out-of-tree NuttX chip.
+
+if ARCH_CHIP_ARM_CUSTOM
+
+config ARCH_CHIP_BEST1700
+	bool
+	default y
+	select ARCH_CORTEXM55
+	select ARCH_HAVE_CUSTOM_VECTORS
+	select ARCH_IDLE_CUSTOM
+	select ARCH_HAVE_TICKLESS
+	select ARMV8M_HAVE_ICACHE
+	select ARMV8M_HAVE_DCACHE
+
+endif

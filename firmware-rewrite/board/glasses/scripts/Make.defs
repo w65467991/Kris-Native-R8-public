@@ -1,0 +1,16 @@
+include $(TOPDIR)/.config
+include $(TOPDIR)/tools/Config.mk
+include $(TOPDIR)/arch/arm/src/armv8-m/Toolchain.defs
+
+ARCHSCRIPT += $(BOARD_DIR)$(DELIM)scripts$(DELIM)glasses.ld
+LDFLAGS += --wrap=_assert --no-undefined -Map=$(TOPDIR)$(DELIM)nuttx.map
+
+# profile.mk is written by build_nuttx.py: the switches for flash writes and what goes with them, for the compiler and the linker script.
+include $(BOARD_DIR)$(DELIM)scripts$(DELIM)profile.mk
+ARCHDEFINES += $(PROFILE)
+ARCHINCLUDES += -I$(BOARD_DIR)$(DELIM)src
+
+CFLAGS := $(ARCHCFLAGS) $(ARCHOPTIMIZATION) $(ARCHCPUFLAGS) $(ARCHINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS)
+CXXFLAGS := $(ARCHCXXFLAGS) $(ARCHOPTIMIZATION) $(ARCHCPUFLAGS) $(ARCHXXINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS)
+CPPFLAGS := $(ARCHINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS)
+AFLAGS := $(CFLAGS) -D__ASSEMBLY__

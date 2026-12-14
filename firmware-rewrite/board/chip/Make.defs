@@ -1,0 +1,6 @@
+include armv8-m/Make.defs
+
+# Delays come from the 6 MHz counter, resets from bsp/boot.c: the generic versions stay out of the image.
+CMN_CSRCS := $(filter-out arm_udelay.c arm_mdelay.c arm_systemreset.c,$(CMN_CSRCS))
+
+CHIP_CSRCS = best1700_chip.c

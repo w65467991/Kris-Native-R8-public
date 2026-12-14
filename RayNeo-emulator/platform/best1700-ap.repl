@@ -1,0 +1,277 @@
+// StrixOS AP, APC1 and BTH. The NOR windows use the same physical backing.
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m55"
+    numberOfMPURegions: 16
+    nvic: nvic
+
+nvic: IRQControllers.NVIC @ sysbus new Bus.BusPointRegistration { address: 0xE000E000; cpu: cpu }
+    // The AP oneshot driver selects the external low-frequency SysTick clock.
+    systickFrequency: 16000
+    // That reference keeps running in the HAL's SLEEPDEEP light sleep and is
+    // the wakeup source; Renode would otherwise stop SysTick at WFI.
+    haltSystickOnDeepSleep: false
+    IRQ -> cpu@0
+
+dwt: Miscellaneous.DWT @ sysbus 0xE0001000
+    frequency: 208000000
+
+// dsp_open reads a 4 MiB window at 0x30e10000. The 24-bit NOR address
+// wraps at 16 MiB; the last part of the DMA source is the start of flash.
+nor: Memory.MappedMemory @ { sysbus 0x10000000; sysbus 0x30000000; sysbus <0x31000000, +0x210000> }
+    size: 0x1000000
+    ResetByte: 0xff
+
+bthNor: Memory.MappedMemory @ { sysbus 0x28000000; sysbus 0x0c000000; sysbus 0x2c000000 }
+    size: 0x400000
+    ResetByte: 0xff
+
+norControl: Miscellaneous.BesNorController @ sysbus 0x40190000
+    storage: nor
+    capacityCode: 0x17
+
+bthNorControl: Miscellaneous.BesNorController @ sysbus 0x50140000
+    storage: bthNor
+    capacityCode: 0x16
+
+nandCache: Memory.MappedMemory @ sysbus 0x34000000
+    size: 0x1000
+    ResetByte: 0xff
+
+nandControl: Miscellaneous.BesNandController @ sysbus 0x40198000
+    cache: nandCache
+    RxRequest -> dma0@0 | dma1@0 | dma2@0
+
+// The AP's Bluetooth driver uploads controller code via DMA to 0x68400000.
+btRam: Memory.MappedMemory @ { sysbus 0x68000000; sysbus 0x60000000 }
+    size: 0x800000
+
+btExchangeRam: Memory.MappedMemory @ sysbus 0x6d020000
+    size: 0x1c000
+
+itcm: Memory.MappedMemory @ { sysbus new Bus.BusPointRegistration {address: 0; cpu: cpu}; sysbus 0x21800000 }
+    size: 0x200000
+
+dtcm: Memory.MappedMemory @ { sysbus new Bus.BusPointRegistration {address: 0x20000000; cpu: cpu}; sysbus 0x00200000; sysbus 0x21000000 }
+    size: 0x400000
+
+psram: Memory.MappedMemory @ { sysbus 0x18000000; sysbus 0x38000000 }
+    size: 0x4000000
+
+psramControl: Miscellaneous.BesPsram @ sysbus 0x40320000
+    storage: psram
+
+aonRam: Memory.MappedMemory @ sysbus 0x23C00000
+    size: 0x20000
+
+// Early AP setup temporarily puts its stack at 0x23040000.
+bthRam: Memory.MappedMemory @ { sysbus 0x23000000; sysbus <0x03000000, +0x260000> }
+    size: 0x400000
+
+uart0: UART.BesUart @ sysbus 0x4000B000
+    IRQ -> nvic@55
+    RxRequest -> dma0@5
+
+uart1: UART.BesUart @ sysbus 0x4000C000
+    IRQ -> nvic@56
+
+cmu: Miscellaneous.BesClockUnit @ {
+        sysbus <0x40000000, +0x90>;
+        sysbus new Bus.BusRangeRegistration { address: 0x40000098; size: 0xa8; offset: 0x98 };
+        sysbus new Bus.BusRangeRegistration { address: 0x40000148; size: 0xeb8; offset: 0x148 }
+    }
+    alwaysOn: false
+    MailboxPeer: bthCmu
+    Apc1: apc1
+    [0-1] -> nvic@[96-97]
+    [2-3] -> cpNvic@[96-97]
+    [4-5] -> nvic@[94-95]
+    [6-7] -> cpNvic@[94-95]
+
+audioDtcm: Memory.MappedMemory @ sysbus 0x20a80000
+    size: 0x80000
+audioIpc: Miscellaneous.BesAudioIpc @ sysbus 0x40000090
+    AudioRx -> nvic@76
+    AudioDone -> nvic@79
+    CpRx -> cpNvic@88
+    CpDone -> cpNvic@91
+    ApRx -> nvic@88
+    ApDone -> nvic@91
+
+bluetooth: Miscellaneous.BesBluetooth @ {
+        sysbus <0x6e030000, +0x1000>;
+        sysbus new Bus.BusRangeRegistration { address: 0x40000140; size: 8; offset: 0x1000 }
+    }
+    TxDone -> nvic@102
+    AuxTxDone -> nvic@103
+    RxReady -> nvic@104
+    CpTxDone -> cpNvic@102
+    CpAuxTxDone -> cpNvic@103
+    CpRxReady -> cpNvic@104
+
+aonCmu: Miscellaneous.BesClockUnit @ sysbus 0x40080000
+    alwaysOn: true
+    Bth: bth
+    Apc1: apc1
+
+ispi: Miscellaneous.BesInternalSpi @ sysbus 0x4000A000
+
+dma0: Miscellaneous.BesDma @ sysbus 0x401A0000
+    IRQ -> nvic@37
+
+dma1: Miscellaneous.BesDma @ sysbus 0x401A8000
+    IRQ -> nvic@38
+
+dma2: Miscellaneous.BesDma @ sysbus 0x40260000
+    IRQ -> nvic@39
+
+i2c0: I2C.BesI2c @ sysbus 0x40006000
+    IRQ -> nvic@50
+
+panelPins: Miscellaneous.BesPanelPins @ sysbus 0x40089000
+    Router: pinRouter
+
+display: Miscellaneous.BesDisplay @ {
+        sysbus <0x401c0000, +0x1000>;
+        sysbus new Bus.BusRangeRegistration { address: 0x40009000; size: 0x1000; offset: 0x1000 }
+    }
+    pins: panelPins
+    IRQ -> nvic@27
+
+gpu: Miscellaneous.BesGpu @ sysbus 0x401f0000
+    IRQ -> nvic@33
+
+gpuRam: Memory.MappedMemory @ sysbus 0x22500000
+    size: 0x80000
+
+iomux: Memory.ArrayMemory @ sysbus 0x40086000
+    size: 0x1000
+
+gpio0: Miscellaneous.BesPanelPins @ sysbus 0x40081000
+    initial: 0xfffffffe // P0_0: temple open; P0_1: crown released
+    Router: pinRouter
+gpio2: Miscellaneous.BesPanelPins @ sysbus 0x4008a000
+    Router: pinRouter
+
+pinRouter: Miscellaneous.BesPinRouter @ sysbus 0x40085000
+    bank0: gpio0
+    bank1: panelPins
+    bank2: gpio2
+    IRQ -> nvic@2
+
+ots: I2C.MixoOts @ i2c0 0x74
+    Motion -> gpio2@14
+
+leftGauge: I2C.BoardI2cRegisters @ i2c0 0x36
+    fuelGauge: true
+rightGauge: I2C.BoardI2cRegisters @ i2c0 0x76
+    fuelGauge: true
+leftGaugeNv: I2C.BoardI2cRegisters @ i2c0 0x0b
+    fuelGauge: true
+rightGaugeNv: I2C.BoardI2cRegisters @ i2c0 0x4b
+    fuelGauge: true
+statusLed: I2C.BoardI2cRegisters @ i2c0 0x30
+    id: 0x40
+
+i2c1: I2C.BesI2c @ sysbus 0x40007000
+    IRQ -> nvic@51
+
+i2c2: I2C.BesI2c @ sysbus 0x40075000
+    IRQ -> nvic@52
+
+i2c3: I2C.BesI2c @ sysbus 0x40076000
+    IRQ -> nvic@53
+
+i2c4: I2C.BesI2c @ sysbus 0x40077000
+    IRQ -> nvic@54
+
+slowTimer: Timers.ARM_SP804_Timer @ sysbus <0x40083000, +0x20>
+    frequency: 16000
+    -> nvic@58
+
+slowTimer1: Miscellaneous.BesTimer @ sysbus 0x40083020
+    frequency: 16000
+    -> nvic@59
+
+fastTimer: Timers.ARM_SP804_Timer @ sysbus <0x40005000, +0x20>
+    frequency: 6000000
+    -> nvic@72
+
+fastTimer1: Miscellaneous.BesTimer @ sysbus 0x40005020
+    frequency: 6000000
+    -> nvic@73
+
+apc1: CPU.CortexM @ sysbus
+    cpuType: "cortex-m55"
+    nvic: cpNvic
+    numberOfMPURegions: 16
+    IsHalted: true
+cpNvic: IRQControllers.NVIC @ sysbus new Bus.BusPointRegistration { address: 0xe000e000; cpu: apc1 }
+    systickFrequency: 16000
+    -> apc1@0
+cpItcm: Memory.MappedMemory @ { sysbus 0x20e00000; sysbus new Bus.BusPointRegistration {address: 0; cpu: apc1} }
+    size: 0x200000
+cpDtcm: Memory.MappedMemory @ { sysbus 0x21c00000; sysbus new Bus.BusPointRegistration {address: 0x20000000; cpu: apc1} }
+    size: 0x400000
+
+cpSlow0: Timers.ARM_SP804_Timer @ sysbus <0x40084000, +0x20>
+    frequency: 16000
+    -> cpNvic@60
+cpSlow1: Miscellaneous.BesTimer @ sysbus 0x40084020
+    frequency: 16000
+    -> cpNvic@61
+cpFast0: Timers.ARM_SP804_Timer @ sysbus <0x40003000, +0x20>
+    frequency: 6000000
+    -> cpNvic@68
+cpFast1: Miscellaneous.BesTimer @ sysbus 0x40003020
+    frequency: 6000000
+    -> cpNvic@69
+
+bth: CPU.CortexM @ sysbus
+    cpuType: "cortex-m55"
+    nvic: bthNvic
+    numberOfMPURegions: 16
+    IsHalted: true
+bthNvic: IRQControllers.NVIC @ sysbus new Bus.BusPointRegistration { address: 0xe000e000; cpu: bth }
+    systickFrequency: 16000
+    -> bth@0
+
+bthCache: Memory.ArrayMemory @ sysbus 0x0338a000
+    size: 0x1000
+bthIsPi: Miscellaneous.BesInternalSpi @ sysbus 0x50009000
+bthCmu: Miscellaneous.BesClockUnit @ sysbus 0x50000000
+    alwaysOn: false
+    bthSide: true
+    MailboxPeer: cmu
+    [0-3] -> bthNvic@[73-76]
+    [4-7] -> bthNvic@[65-68]
+bthUart: UART.BesUart @ sysbus 0x5000b000
+    IRQ -> bthNvic@22
+bthSlow0: Miscellaneous.BesTimer @ sysbus 0x4008b000
+    frequency: 16000
+    -> bthNvic@19
+bthSlow1: Miscellaneous.BesTimer @ sysbus 0x4008b020
+    frequency: 16000
+    -> bthNvic@20
+bthFast0: Miscellaneous.BesTimer @ sysbus 0x50002000
+    frequency: 6000000
+    -> bthNvic@23
+bthFast1: Miscellaneous.BesTimer @ sysbus 0x50002020
+    frequency: 6000000
+    -> bthNvic@24
+
+bthI2c0: I2C.BesI2c @ sysbus 0x50006000
+    IRQ -> bthNvic@39
+bthI2c1: I2C.BesI2c @ sysbus 0x50007000
+    dma: bthDma1
+    IRQ -> bthNvic@40
+bthImu: Sensors.LSM6DSO_IMU @ bthI2c1 0x6a
+bthI2c2: I2C.BesI2c @ sysbus 0x50008000
+    IRQ -> bthNvic@41
+bthI2c3: I2C.BesI2c @ sysbus 0x5000a000
+    IRQ -> bthNvic@42
+bthI2c4: I2C.BesI2c @ sysbus 0x5000d000
+    IRQ -> bthNvic@43
+bthDma0: Miscellaneous.BesDma @ sysbus 0x50130000
+    IRQ -> bthNvic@29
+bthDma1: Miscellaneous.BesDma @ sysbus 0x50170000
+    IRQ -> bthNvic@30

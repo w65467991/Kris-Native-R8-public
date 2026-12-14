@@ -1,0 +1,149 @@
+Trial 201 display result
+
+UNKNOWN which MAX77713 step failed on the glasses. All three starts passed panel
+setup with ID 0x87 by soft SPI and read 0x31 for both panel current limits.
+LIKELY a bus 2 transfer failure. The earlier SC8315 read at 0x75 returned -5,
+which the old I2C reader returned for TX abort. Pixel setup also returned -5
+for read-back mismatches, so its old log cannot distinguish the failures.
+
+PROVEN from LLVM disassembly of stock 1.0.4.12. Board startup registers bus 2
+at 0x10879568 and opens it via 0x108c5a30. Table 0x20101344 gives controller
+0x40075000 and clock IDs 0x5b/0x34. Pads and pull-ups are set via 0x10684c.
+Clock divider and 400 kHz timing come from 0x10395a and 0x1088b8. Our SC8315
+probe had already configured those same settings before the first display start.
+The stock waits for idle before changing TAR at 0x109454 and 0x1095fc.
+0x10822d98 selects 7-bit 0x70, and 0x10822c56–0x10822c7c sets up split reads.
+0x10822fdc, 0x10823048 and 0x108230da enforce the 0x11/0x12 fields.
+0x108231fc and 0x10823246 test the transfer result alone for 0x10/0x0c.
+The 1.0.7.22 AP agrees at 0x10975838, 0x108a20 and 0x1088f6f0.
+
+bsp/input.c and input.h add a bus-locked error snapshot and use the stock's
+idle wait, one-second polling limit and abort handling on bus 2.
+bsp/display.c pixel_access(), pixel_readback() and pixel_setup() keep both
+stock field checks, retry I2C failures, and log differing voltage and enable
+read-backs. The checks keep the enable pin low after a final failure and
+refuse voltage readings above 1850 mV before turning on the converter.
+The panel setup gate stays in place to avoid powering a misconfigured panel.
+
+Example logs from the host and Renode runs:
+max77713: R 0c err -5 val 00 st 06 raw 0250 abrt 00000001
+max77713: W 10 err -5 val 25 st 06 raw 0250 abrt 00000001
+max77713: R 10 err 0 val 24 want 25
+max77713: 0c=01 10=25 11=11 12=10
+Failed reads use 00 until a byte arrives. Failed writes show the requested byte.
+The three fully failed starts in the host trial case add 18 MAX77713 lines.
+
+tests/display/run.py: 5 suites passed, 0 failed. Logic 3,871 checks, stock
+logic 18,659 inputs, faults 445 checks, BOOT2 16 cases, all with 0 failures.
+Register comparisons found 0 unexplained differences. New fault cases cover
+the three trial logs, read-back masks, retargeting, STOP, retries and timeout.
+Renode emulator_ui.py passed 14 checks. emulator_compare.py --logs passed
+against the saved stock boot trace, with all 12 MAX77713 accesses matching.
+The 3 s Renode boot without a MAX77713 model showed all 6 failed reads,
+including status and abort source, and the display reported no pixel supply.
+Renode used a temporary config and history path to run inside the sandbox.
+python3 firmware-rewrite/build_nuttx.py --help passed.
+MAKEFLAGS=KCONFIG_WARNING= python3 firmware-rewrite/build_nuttx.py --no-link
+  --trial-seconds 600 --out firmware-rewrite/build/display-nuttx passed.
+The build used the cached sources. --no-link excludes the stock radio program.
+The linker warned about missing __start. The AP booted in Renode.
+The sandbox denied the shared worktree's index write. The approval request
+failed. The commit is saved in firmware-rewrite/build/display-201.bundle.
+
+Real-glasses bus status, actual MAX77713 bytes and board version remain unknown.
+Bus timeouts can make a failed start slower. The stock powers three board pins
+before display setup. The two later trial starts still failed after our power
+setup drove those pins, and the supplies they control are unknown.
+
+Round 2
+
+PROVEN in stock 1.0.4.12 with LLVM. VSENSOR starts at 0x108794f6, the
+three pulled-up GPIOs go high via 0x10879538, and the 2 ms wait at 0x1087953c
+precedes bus 2 registration at 0x10879568. Display startup at 0x1087958c
+precedes SC8315 at 0x108795c6. Stock 1.0.7.22 has the same order.
+
+rayneo_main now enables VSENSOR, raises GPIOs 0x1a/0x1b/0x0d, waits 2 ms
+and sets up bus 2 before the first MAX77713 start. The SC8315 register 2
+read follows MAX77713, or follows bus setup in builds without display.
+Late power setup handles the contacts and source GPIOs. Bus 2 reads CMU
+0x40000000 and executes DSB SY after each gate/reset write (0x104de0,
+0x105156). It replaces both CON speed bits (0x108a36–0x108a40). Abort bit 9
+recovery reads CLR_TX_ABRT, fixes CON and TAR, reads CLR_TX_ABRT again and
+then reads CLR_INTR (0x108826–0x108852). RX_UNDER, RX_OVER and TX_OVER have
+distinct errno values. The first failed transfer adds one register snapshot
+before the clears. Subsequent errors use the short device line.
+
+Display and input run.py passed 5 suites. Logic 3,871 checks, stock logic
+18,659 inputs, faults 495 checks and BOOT2 16 cases had zero failures.
+Register comparisons had zero unexplained differences. In the fault model,
+both devices NACK with 201's order and until the three outputs have been
+high for 2 ms. They answer in the revised order. The suite covers abort
+bits 9 and 10, separate and combined RAW causes and the one-time snapshot.
+Power run.py passed four host test runs, the build-switch checks and three
+comparison suites. These included 300 battery cases, 18 write-protection
+cases and detection of all 29 intentional sleep and write-protection errors.
+
+The source-only `build_nuttx.py --no-link --trial-seconds 600` build passed
+with both drivers, with either display or power omitted, and with both
+omitted. LLVM confirmed the startup call order in all four images and four
+readback/barrier pairs in the bus 2 setup. The linker reported the existing
+missing __start warning. The native app harness linked with host overrides
+SCHED_PRIORITY_DEFAULT=100 and BOOT_ANALOG=0.
+
+Renode UI passed 14 checks with the MAX77713 model. Without the model, the
+AP boot logged one full snapshot with CON 0x65, six short MAX77713 errors,
+the SC8315 error and a successful battery start. Unicorn suites used the
+cached local library from round 1 and the LLVM objdump wrapper.
+
+UNKNOWN whether the corrected order restores bus 2 on the glasses, which
+transfer or read-back failed in 201, and which rails the GPIOs switch. The
+later MAX77713 failures in 201 occurred after the GPIO assertions. The
+harness's power-ready check tests the ordering hypothesis.
+
+Round 3
+
+PROVEN in 1.0.4.12 with LLVM. ADC init at 0x10879574 precedes display at
+0x1087958c. BOARD_ID is PMU GPADC channel 3 (name table 0x18330168 and
+channel assignment at 0x10879244). The version table at 0x182cf7e4 uses
+strict bounds at 0x1074d0a6–0x1074d0bc. Default -1 selects MAX77713 bus 1
+at 0x10822d0a–0x10822d18. Versions 0–4 select bus 2. Address 0x70 is common.
+The signed branch at 0x10822ea6 skips 0x11/0x12 for versions at or below 0.
+The panel adds safe state for QSPI0 at version 0 (0x1074fbe2) and initializes
+the SPI controller only above 2 (0x1074fbfa–0x1074fbfe). GPIO and SPI ID
+branches are at 0x10751a0c–0x10751a1c.
+
+Both second witnesses agree. AP 1.0.7.22 uses the ADC table at 0x1820a004,
+bus select at 0x1088f5ea–0x1088f5f8 and panel branches at 0x106878da–0x106878fa.
+Recovery 1.0.7.22 uses the table at 0x18014d60, bus select at
+0x100b91c6–0x100b91d4 and panel branches at 0x100b7636–0x100b7656. Its board
+pre-init is a stub at 0x100a25ee. This recovery lights the owner's lens.
+
+input.c reads and calibrates two BOARD_ID samples at boot, restoring the
+GPIO, GPADC settings and clock. rayneo_main.c reads BOARD_ID after the
+round 2 bus 2 startup and before display. display.c selects the stock
+bus, register sequence and panel path. Bus 1 uses the shared I2C mutex.
+After the selected bus fails its 0x0c retries, the alternate bus gets
+one split 0x0c read. Every write requires an answer on its bus in that
+enable cycle. The first bus 2 failure still records the full snapshot.
+
+Modeled 201 at version -1, with the harness ADC input of 500 raw / 400 mV:
+
+  board: ADC raw 500, 400 mV, version -1 (default), samples 2/2, err 0
+  max77713: 0c=01 10=25
+  display: on, id 87 (gpio), max bus 1, level 127, columns 8/8, shifts 0/0, rows 10/6, limit 31/31, error 0
+  AP-NUTTX: display 0
+  i2c2: [first-failure snapshot at SC8315 address 0x75]
+  sc8315: R 02 err -5 val 00 st 06 raw 0250 abrt 00000001
+
+The two later display starts in the model also came on via bus 1, at
+level 19. Bus 1 is the LIKELY MAX77713 connection on the owner's glasses.
+The actual ADC measurement, board version, bus 1 response and exact 201
+transfer failure remain UNKNOWN until a hardware trial.
+
+Verification passed. Display logic had 3,871 host checks, 649 harness
+checks and 24 BOARD_ID edge comparisons with the stock table. The full
+display comparison and BOOT2 pin suites passed. The full power suite
+passed, including its four host binaries, 24 RTC cases and 18 protection
+cases. Bluetooth passed 549,655 checks. The NuttX source-only 600 s trial
+built in all four display/power combinations. LLVM confirmed the startup
+call order and the builds reported the existing missing __start warning.

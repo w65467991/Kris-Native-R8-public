@@ -1,0 +1,3 @@
+#pragma once
+enum { EPERM = 1, EIO = 5, EAGAIN = 11, ENODEV = 19, EINVAL = 22, ENOSPC = 28, EPIPE = 32,
+       EOVERFLOW = 75, ENOTSUP = 95, ENOBUFS = 105, ETIMEDOUT = 110 };

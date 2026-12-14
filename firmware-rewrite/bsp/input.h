@@ -190,6 +190,7 @@ int io_i2c_end(unsigned bus, int error);
  * after an error. */
 int io_pmu_read(unsigned reg, uint16_t *value);
 int io_pmu_write(unsigned reg, uint16_t value);
+int io_syspll_read(uint16_t words[4]);
 /* The same for chip 1 (codec's analog part) or 5 (PSRAM's PHY) on that bus, register 0..0x3ff, as the stock's sleep reaches them
  * (hal_analogif_reg_read with 0x1022, 0x508b). Other chips and registers: -EINVAL. Thread or idle context, not with a hardware lock held. */
 int io_analog_read(unsigned chip, unsigned reg, uint16_t *value);
@@ -203,7 +204,7 @@ void io_delay_us(uint32_t us);     /* busy wait */
 void io_sleep_ms(uint32_t ms);     /* gives up the processor */
 
 /* Operating system glue: bottom of input.c for NuttX, the test files under BSP_TEST. */
-enum io_lock { IO_LOCK_DISPLAY, IO_LOCK_I2C0, IO_LOCK_I2C1, IO_LOCK_I2C2, IO_LOCK_BRIGHTNESS, IO_LOCK_FUSE, IO_LOCKS };
+enum io_lock { IO_LOCK_DISPLAY, IO_LOCK_I2C0, IO_LOCK_I2C1, IO_LOCK_I2C2, IO_LOCK_BRIGHTNESS, IO_LOCK_FUSE, IO_LOCK_SYSFREQ, IO_LOCKS };
 enum io_sem { IO_SEM_FRAME, IO_SEM_INPUT, IO_SEM_EVENT, IO_SEMS };
 void io_lock(enum io_lock lock);
 void io_unlock(enum io_lock lock);

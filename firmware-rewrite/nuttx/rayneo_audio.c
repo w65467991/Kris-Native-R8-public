@@ -14,13 +14,13 @@
 #include "input.h"
 #include "rayneo_ble.h"
 #include "rayneo_link.h"
-#if BSP_DSP_TRIAL
-#include "dsp.h"
-#elif BSP_DSP
+#if BSP_DSP
 #include "audio_dsp.h"
-#include "audio_opus.h"
 #include "dsp.h"
+#if !BSP_DSP_TRIAL
+#include "audio_opus.h"
 #include <time.h>
+#endif
 #endif
 
 static sem_t work;
@@ -40,7 +40,19 @@ static int sound(const uint8_t *message, size_t size, unsigned bound)
         return 0;
     }
 #endif
+#if BSP_DSP_TRIAL
+    if (packet) {
+        struct audio_stream_status stream;
+        audio_stream_status(&stream);
+        if (stream.dsp) return -EPIPE;
+    } else {
+        int result = rayneo_link_send_sound(RAYNEO_LINK_ASSISTANT, message, size, bound);
+        audio_dsp_serve_sent(result);
+        return result;
+    }
+#else
     if (!packet) return rayneo_link_send_sound(RAYNEO_LINK_ASSISTANT, message, size, bound);
+#endif
     size_t length = (message[5] & 127) | (size_t)message[6] << 7;       /* audio_message(): always longer than 127 bytes */
     packet(message + 7, length);
     return 0;
@@ -66,7 +78,7 @@ static bool folded(void)
 }
 
 #if BSP_DSP_TRIAL
-static const char *const trial_names[] = {"ladder", "stop", "capture", "banks24", "wfi"};
+static const char *const trial_names[] = {"ladder", "stop", "capture", "banks24", "wfi", "serve"};
 static sem_t trial_work, line_work;
 static struct dsp_trial_line lines[32];
 static unsigned line_in, line_out;
@@ -74,9 +86,10 @@ static unsigned line_in, line_out;
 static void wake_trial(void) { sem_post(&trial_work); }
 static void wake_lines(void) { sem_post(&line_work); }
 
-static void queue_trial(enum dsp_trial_step step, int seconds, uint32_t request)
+static void queue_trial(enum dsp_trial_step step, int seconds, uint32_t request, bool skip_sysfreq,
+                        unsigned channels, bool around)
 {
-    if (!dsp_trial_queue(step, seconds, request)) return;
+    if (!dsp_trial_queue(step, seconds, request, skip_sysfreq, channels, around)) return;
 #if BOOT_TRIAL
     trial_link_watch_arm();             /* an accepted request: 90 s without a phone frame ends the trial (the main line's watch) */
 #endif
@@ -259,19 +272,46 @@ static void report(const struct rayneo_link_message *m)
 #if BSP_DSP
     char state[12];
     int64_t seconds, request = 0;
+    /* rayneo_link_string takes the first "d3" for every step.
+     * {"d3":"stop","d3":"serve",...} is a stop. */
     if (rayneo_link_string(m, "d3", state, sizeof state)) {
         if (!rayneo_link_number(m, "request", &request) || request < 0 || request > UINT32_MAX) request = 0;
 #if BSP_DSP_TRIAL
-        unsigned step = 0;
+        unsigned step = 0, channels = 1;
+        bool skip_sysfreq = false, around = false;
         while (step < sizeof trial_names / sizeof *trial_names && strcmp(state, trial_names[step])) step++;
-        if (step == DSP_TRIAL_WFI) {
+        if (step == DSP_TRIAL_SERVE) {
+            static const char ch_key[] = "\"ch\"", pickup_key[] = "\"pickup\"";
+            int64_t ch;
+            char pickup[12];
+            if (!rayneo_link_number(m, "seconds", &seconds) || seconds < 1 || seconds > 120) seconds = 0;
+            if (memmem(m->text, m->text_size, ch_key, sizeof ch_key - 1)) {
+                if (rayneo_link_number(m, "ch", &ch) && (ch == 1 || ch == 2)) channels = ch;
+                else seconds = 0;
+            }
+            if (memmem(m->text, m->text_size, pickup_key, sizeof pickup_key - 1)) {
+                if (channels != 2 || !rayneo_link_string(m, "pickup", pickup, sizeof pickup)) seconds = 0;
+                else if (!strcmp(pickup, "around")) around = true;
+                else if (strcmp(pickup, "ahead")) seconds = 0;
+            }
+        } else if (step == DSP_TRIAL_WFI) {
             static const char seconds_key[] = "\"seconds\":";
             if (!rayneo_link_number(m, "seconds", &seconds))
                 seconds = memmem(m->text, m->text_size, seconds_key, sizeof seconds_key - 1) ? 0 : 15;
             if (seconds < 1 || seconds > 60) seconds = 0;
         } else if (step != DSP_TRIAL_CAPTURE || !rayneo_link_number(m, "seconds", &seconds) || seconds < 1 || seconds > 20)
             seconds = 0;
-        queue_trial(step, (int)seconds, request);
+        if (step == DSP_TRIAL_CAPTURE || step == DSP_TRIAL_LADDER) {
+            static const char sysfreq_key[] = "\"sysfreq\"";
+            int64_t sysfreq;
+            if (rayneo_link_number(m, "sysfreq", &sysfreq)) {
+                if (sysfreq == 0) skip_sysfreq = true;
+                else seconds = step == DSP_TRIAL_LADDER ? -1 : 0;
+            } else if (memmem(m->text, m->text_size, sysfreq_key, sizeof sysfreq_key - 1)) {
+                seconds = step == DSP_TRIAL_LADDER ? -1 : 0;
+            }
+        }
+        queue_trial(step, (int)seconds, request, skip_sysfreq, channels, around);
 #else
         for (unsigned i = 0; i < sizeof trial_names / sizeof *trial_names; i++) {
             if (strcmp(state, trial_names[i])) continue;
@@ -294,13 +334,19 @@ static void report(const struct rayneo_link_message *m)
 #if BSP_DSP_TRIAL
     struct dsp_trial_status trial;
     dsp_trial_status(&trial);
+    struct dsp_serve_report served;
+    audio_dsp_serve_report(&served);
+    /* rayneo_link.c's single link_thread drains frames in rayneo_link_step.
+     * dispatch calls handlers synchronously. The emulator injection runs
+     * before registration, so no two calls can use this buffer together. */
+    static char json[1536];
 #else
     uint32_t flags = io_irq_save();
     struct trial_status trial = trial_status;
     io_irq_restore(flags);
     int32_t left = trial.state ? (int32_t)(trial.until - boot_time_ms()) : 0;
-#endif
     char json[896];
+#endif
 #else
     char json[640];
 #endif
@@ -318,6 +364,11 @@ static void report(const struct rayneo_link_message *m)
 #if BSP_DSP_TRIAL
                         "},\"trial\":{\"state\":\"%s\",\"rung\":%u,\"part\":%u,\"error\":%d,\"request\":%lu,"
                         "\"unsent\":%lu,\"sleeps\":%lu,\"stop_fault\":\"%s\"}"
+                        ",\"serve\":{\"n\":%u,\"why\":\"%s\",\"error\":%d,\"open_ms\":%lu,\"attach_ms\":%lu,\"end_ms\":%lu,"
+                        "\"window_ms\":%lu,\"frames\":%lu,\"handed\":%lu,\"drained\":%lu,\"overrun\":%lu,\"bytes\":%lu,"
+                        "\"gaps\":%lu,\"ts_gaps\":%lu,\"opens\":%u,\"takeover\":%d,\"ap\":[%u,%u,%u],\"stamp\":[%u,%u,%u],"
+                        "\"slow\":%u,\"waits\":%u,\"ch\":%u,\"odd\":%u,\"refused\":%lu,"
+                        "\"kind\":%u,\"switches\":%u,\"two_ms\":%lu,\"two_frames\":%lu,\"two_handed\":%lu,\"one_ms\":%lu,\"two_rate\":%u}"
 #elif BSP_DSP
                         "},\"trial\":{\"state\":\"%s\",\"pending\":\"%s\",\"left_ms\":%lu,\"error\":%d,\"request\":%lu}"
 #else
@@ -327,8 +378,15 @@ static void report(const struct rayneo_link_message *m)
                         (unsigned long)s.packets, (unsigned long)s.dropped, (unsigned long)s.restarts, (unsigned long)s.late, (unsigned long)s.load,
                         (unsigned long)s.load_max
 #if BSP_DSP_TRIAL
-                        , "Alone", trial.state, trial.rung, trial.part, trial.error, (unsigned long)trial.request,
+                        , s.dsp && s.open ? "DSP" : "Alone", trial.state, trial.rung, trial.part, trial.error, (unsigned long)trial.request,
                         (unsigned long)trial.unsent, (unsigned long)trial.sleeps, dsp_stop_fault() ? dsp_stop_fault() : "none"
+                        , served.n, served.why, served.error, (unsigned long)served.open_ms, (unsigned long)served.attach_ms,
+                        (unsigned long)served.end_ms, (unsigned long)served.window_ms, served.frames, served.handed, served.drained,
+                        served.overrun, served.bytes, served.gaps, served.ts_gaps, served.opens, served.takeover,
+                        served.ap[0], served.ap[1], served.ap[2], served.stamp[0], served.stamp[1], served.stamp[2],
+                        served.slow, served.waits, served.ch, served.odd, served.refused,
+                        served.kind, served.switches, served.two_ms, served.two_frames, served.two_handed, served.one_ms,
+                        served.two_rate
 #elif BSP_DSP
                         , s.open && s.dsp ? "DSP" : "Alone", trial_names[trial.state], trial_names[trial.pending],
                         (unsigned long)(left > 0 ? left : 0), trial.error, (unsigned long)trial.request
@@ -361,11 +419,17 @@ bool rayneo_audio_local(void (*packet)(const uint8_t *opus, size_t size))
         audio_stream_request(close, sizeof close - 1);
         wait_for(false);
         local = NULL;
+#if BSP_DSP_TRIAL
+        audio_dsp_trial_local(false);
+#endif
         return true;
     }
     if (s.open) return local != NULL;
 #if BSP_DSP && !BSP_DSP_TRIAL
     queue_trial(TRIAL_END, 0, 0);
+#endif
+#if BSP_DSP_TRIAL
+    audio_dsp_trial_local(true);
 #endif
     local = packet;
     audio_stream_request(open, sizeof open - 1);
@@ -421,11 +485,6 @@ static void probe_audio(void)
 #if BSP_DSP_TRIAL
 static void *audio_thread(void *arg)
 {
-#if BOOT_TEST_HOOKS && defined(DSP_TRIAL_EMULATOR_LADDER)
-    static const char ladder[] = "{\"d3\":\"ladder\",\"request\":1}";
-    struct rayneo_link_message m = {.text = ladder, .text_size = sizeof ladder - 1};
-    report(&m);
-#endif
     for (;;)
         if (!sem_wait(&trial_work)) dsp_trial_run();
     return arg;
@@ -504,6 +563,9 @@ int rayneo_audio_start(void)
 #elif BSP_DSP
     audio_dsp_wake(wake);
 #endif
+#if BSP_DSP
+    audio_dsp_init();
+#endif
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, 12288);
     pthread_attr_setschedparam(&attributes, &priority);
@@ -515,6 +577,11 @@ int rayneo_audio_start(void)
     pthread_detach(thread);
     priority.sched_priority = DSP_COLD_PRIORITY;
     pthread_attr_setschedparam(&attributes, &priority);
+#if BOOT_TEST_HOOKS && defined(DSP_TRIAL_EMULATOR_LADDER)
+    static const char ladder[] = "{\"d3\":\"ladder\",\"request\":1}";
+    struct rayneo_link_message m = {.text = ladder, .text_size = sizeof ladder - 1};
+    report(&m);
+#endif
     error = pthread_create(&thread, &attributes, audio_thread, NULL);
 #else
     int error = pthread_create(&thread, &attributes, audio_thread, NULL);

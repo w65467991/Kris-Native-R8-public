@@ -23,7 +23,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             counter = alwaysOn ? 0x50 : bthSide ? 0x90 : 0x288;
             pairs = new HashSet<long>(alwaysOn
                 ? new long[] { 0x10, 0x40, 0xc8, 0x180, 0x190 }
-                : new long[] { 0, 8, 0x10, 0x34, 0x3c, 0x44, 0xe4, 0x160, 0x170, 0x178, 0x188, 0x244, 0x254 });
+                // 0x60/0x64: the system and flash clock selection, set and clear, both read back as the state (hal_cmu_sys_set_freq; the glasses
+                // read cmu60 = cmu64 = 0081e702 in trial 213).
+                : new long[] { 0, 8, 0x10, 0x34, 0x3c, 0x44, 0x60, 0xe4, 0x160, 0x170, 0x178, 0x188, 0x244, 0x254 });
             Reset();
         }
 

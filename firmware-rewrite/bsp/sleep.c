@@ -14,6 +14,7 @@
  * PMU 0x84 bit 5 and 0x164 bit 13 follow flags that the stock's pmu_open sets (0x20106f04, 0x2010421e), which our image does not run:
  * they stay as the second stage left them. The record of the register comparison is tests/power/sleep_compare.py. */
 #include "sleep.h"
+#include "sysfreq.h"
 
 #include <errno.h>
 #include <stddef.h>
@@ -393,7 +394,7 @@ bool sleep_deep(uint32_t left_us)
     if (!DEEP_SLEEP_TEST && !switched_on) sleep_switch(true);       /* an image without the test: on from the start */
     if (!test && !sleep_state.on) return false;         /* off: a plain WFI, nothing counted */
     if (sleep_state.off) return refuse(SLEEP_OFF);
-    if (holds) return refuse(SLEEP_HELD);
+    if (holds || sysfreq_sleep_blocked()) return refuse(SLEEP_HELD);
     if (boot_now()->stage < BOOT_STAGE_HEALTHY) return refuse(SLEEP_STARTING);
     if (!bt_idle()) return refuse(SLEEP_RADIO);
     if (!test && left_us < SLEEP_MIN_US) return refuse(SLEEP_SOON);

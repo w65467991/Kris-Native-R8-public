@@ -24,6 +24,7 @@
 #endif
 
 #include "dsp.h"
+#include "boot.h"
 #include "dsp_link.h"
 #include "dsp_port.h"
 #include "dsp_windows.h"
@@ -147,6 +148,9 @@ static uint8_t private_ring[2][AP_RING_SIZE] __attribute__((aligned(AP_RING_ALIG
 /* What crossed for one virtqueue: ring 0 carries the DSP's messages into buffers the AP offers, ring 1 the AP's own. */
 static struct {
     volatile uint8_t *wire;             /* the ring in shared memory, as the AP addresses it */
+#if !BTH_LINK_INSTANCE
+    uint32_t mapped;                    /* ring 0, mapped only inside a TCM section */
+#endif
     uint32_t wire_da;                   /* the same ring as the DSP addresses it: the base of every published buffer */
     uint32_t count, ring_size, buffer_size, used_offset;
     uint16_t offered, completed;        /* private avail entries mirrored, wire used entries imported */
@@ -163,7 +167,12 @@ static uint32_t rx_notify, tx_notify;
 static uint16_t ap_write;               /* our channel's write index: never read back from the block the DSP can write */
 static uint32_t peer_control, peer_list;
 static uint16_t peer_depth;             /* the DSP's channel as first seen and checked: none of it is read a second time */
+#if BTH_LINK_INSTANCE
 static const volatile struct phys_record *peer_records;
+#else
+static bool seeded, return_denied;
+static uint32_t return_denied_at;
+#endif
 static uint8_t returns_tries;
 static bool mirrored;                   /* OpenAMP has kicked once since the start: the notify IDs are known */
 static struct { uint32_t first, end; } link_regions[LINK_REGIONS];      /* normalized, see normal() */
@@ -231,21 +240,25 @@ uint32_t dsp_peer_ram(uint32_t address, uint32_t size)
 {
     if (within(address, size, DSP_IMAGE_FIRST, DSP_IMAGE_END))
         address += DSP_PSRAM_ALIAS;
-    if (within(address, size, DSP_DRAM_FIRST, DSP_DRAM_END) ||
-        within(address, size, DSP_BUS_DRAM_FIRST, DSP_CONTROL_FIRST) ||
+    if (within(address, size, DSP_DRAM_FIRST, DSP_DRAM_END))
+        address += DSP_BUS_DRAM_FIRST - DSP_DRAM_FIRST;
+    if (within(address, size, DSP_BUS_DRAM_FIRST, DSP_CONTROL_FIRST) ||
         within(address, size, DSP_IMAGE_UNCACHED, DSP_IMAGE_END + DSP_PSRAM_ALIAS))
         return address;
     return 0;
 }
 
+const char *dsp_buffer_kind(uint32_t address, uint32_t size)
+{
+    if (dsp_is_tcm(address, size)) return "tcm";
+    if (within(address, size, DSP_IMAGE_FIRST, DSP_IMAGE_END) ||
+        within(address, size, DSP_IMAGE_UNCACHED, DSP_IMAGE_END + DSP_PSRAM_ALIAS)) return "psram";
+    return "other";
+}
+
 /* One name for each byte of DSP memory, whichever view the DSP used: PSRAM by its uncached alias, the DSP's local DRAM
  * by its bus view. 0 outside the peer's RAM. */
-static uint32_t normal(uint32_t address, uint32_t bytes)
-{
-    uint32_t at = dsp_peer_ram(address, bytes);
-    if (at >= DSP_DRAM_FIRST && at < DSP_DRAM_END) at += DSP_BUS_DRAM_FIRST - DSP_DRAM_FIRST;
-    return at;
-}
+static uint32_t normal(uint32_t address, uint32_t bytes) { return dsp_peer_ram(address, bytes); }
 
 #endif
 
@@ -306,10 +319,36 @@ static void check_peer_command(void)
 
 static void returns_watch(void);
 
+#if !BTH_LINK_INSTANCE
+/* Startup runs in thread context. Let the sleep and wake IRQs run between attempts. */
+static bool launch_begin(unsigned *flags)
+{
+    for (unsigned attempt = 0; attempt < 3; attempt++) {
+        if (dsp_tcm_begin(flags)) return true;
+        dsp_tcm_denied(DSP_TCM_LAUNCH);
+        if (attempt < 2) io_sleep_ms(1);
+    }
+    return false;
+}
+
+static bool rx_begin(unsigned *flags)
+{
+    if (dsp_tcm_begin(flags)) return true;
+    dsp_tcm_denied(DSP_TCM_RX);
+    return false;
+}
+
+static volatile uint8_t *wire_ring(unsigned i)
+{
+    return i ? queue[i].wire : dsp_memory(queue[0].mapped);
+}
+#endif
+
 /* Moves what the DSP has given back into the private used ring. A used entry is accepted only for a descriptor the AP has
  * offered and not yet seen back, whose wire copy still holds what the AP published, with a length inside that buffer; for
  * ring 0 the bytes are copied out of shared memory first and their RPMsg header must fit them. Everything else is a link
  * error and nothing of it reaches OpenAMP. Called with the IRQ lock held. */
+#if BTH_LINK_INSTANCE
 static int import_completions(unsigned i)
 {
     uint32_t count = queue[i].count, used_offset = queue[i].used_offset;
@@ -356,12 +395,79 @@ static int import_completions(unsigned i)
     return 0;
 }
 
+#else
+static int import_completions(unsigned i)
+{
+    uint32_t count = queue[i].count, used_offset = queue[i].used_offset;
+    unsigned flags;
+    if (!i && !rx_begin(&flags)) return DSP_TCM_ASLEEP;
+    const volatile uint8_t *wire = wire_ring(i);
+    uint16_t end = ((const volatile uint16_t *)(wire + used_offset))[1];
+    dsp_barrier();
+    if (!i) dsp_tcm_end(flags);
+    uint16_t *local = (void *)(private_ring[i] + used_offset);
+    struct completion *checked = (void *)(local + 2);
+    if ((uint16_t)(end - queue[i].completed) > count) return -EBADMSG;
+    for (; queue[i].completed != end; queue[i].completed++) {
+        unsigned slot = queue[i].completed & (count - 1);
+        if (!i && !rx_begin(&flags)) return DSP_TCM_ASLEEP;
+        wire = wire_ring(i);
+        const volatile struct completion *entries = (const volatile void *)(wire + used_offset + 4);
+        const volatile struct descriptor *descriptors = (const volatile void *)wire;
+        struct completion entry = {entries[slot].id, entries[slot].size};
+        bool valid = entry.id < count && queue[i].outstanding[entry.id];
+        struct descriptor expected;
+        if (valid) {
+            expected = queue[i].published[entry.id];
+            valid = descriptors[entry.id].address == expected.address && descriptors[entry.id].size == expected.size &&
+                    descriptors[entry.id].flags == expected.flags && descriptors[entry.id].next == expected.next &&
+                    entry.size <= expected.size;
+        }
+        if (!i) dsp_tcm_end(flags);
+        if (!valid) return -EBADMSG;
+        uint32_t offset = (uint32_t)expected.address - queue[i].wire_da;
+        if (i == 0) {
+            if (entry.size < RPMSG_HEADER) return -EBADMSG;
+            uint8_t *buffer = private_ring[i] + offset;
+            for (unsigned n = 0; n < entry.size;) {
+                unsigned bytes = entry.size - n > 512 ? 512 : entry.size - n;
+                if (!rx_begin(&flags)) return DSP_TCM_ASLEEP;
+                const volatile uint8_t *payload = dsp_memory(queue[0].mapped + offset + n);
+                for (unsigned j = 0; j < bytes; j++) buffer[n + j] = payload[j];
+                dsp_tcm_end(flags);
+                n += bytes;
+            }
+            uint32_t destination;
+            memcpy(&destination, buffer + 4, sizeof destination);
+            unsigned length = buffer[12] | (unsigned)buffer[13] << 8;
+            if (RPMSG_HEADER + length > entry.size ||
+                (destination == RPMSG_NS && (length != RPMSG_NS_BYTES ||
+                                             !memchr(buffer + RPMSG_HEADER, 0, RPMSG_NS_NAME))))
+                return -EBADMSG;
+        } else {
+            /* Use the real capacity for a reclaimed TX buffer. */
+            entry.size = queue[i].buffer_size;
+        }
+        checked[slot] = entry;
+        queue[i].outstanding[entry.id] = false;
+    }
+    dsp_barrier();
+    local[1] = end;
+    return 0;
+}
+
+#endif
+
 /* Mirrors what OpenAMP has offered since the last kick onto the wire. OpenAMP's own descriptors must be single buffers
  * inside its pool for that ring; the DSP gets the same buffer at the same offset of the wire ring, in its own addresses.
  * TX bytes are copied out here, so the DSP never reads AP-private memory. Called with the IRQ lock held. */
 static int publish_offers(unsigned i)
 {
+#if BTH_LINK_INSTANCE
     volatile uint8_t *wire = queue[i].wire;
+#else
+    volatile uint8_t *wire = wire_ring(i);
+#endif
     uint8_t *local = private_ring[i];
     uint32_t count = queue[i].count;
     const volatile uint16_t *avail = (const volatile void *)(local + 16 * count);
@@ -369,6 +475,11 @@ static int publish_offers(unsigned i)
     uint16_t end = avail[1];
     dsp_barrier();
     if ((uint16_t)(end - queue[i].offered) > count) return -EIO;
+#if !BTH_LINK_INSTANCE
+    /* Bound the TCM section even if the peer publishes a larger ring. */
+    if (!i && (uint16_t)(end - queue[i].offered) > EXPECT_COUNT)
+        end = queue[i].offered + EXPECT_COUNT;
+#endif
     for (; queue[i].offered != end; queue[i].offered++) {
         unsigned slot = queue[i].offered & (count - 1);
         unsigned id = avail[2 + slot];
@@ -379,9 +490,11 @@ static int publish_offers(unsigned i)
         if (desc.address < base || desc.address - base >= (uint64_t)queue[i].buffer_size * count ||
             (desc.address - base) % queue[i].buffer_size || desc.size > queue[i].buffer_size ||
             (i == 1 && desc.size < RPMSG_HEADER) || desc.flags != (i == 0 ? DESC_WRITE : 0)) {
+#if BTH_LINK_INSTANCE
             dsp_log(LINK_LOG "offer queue=%u id=%u offset=%lx size=%lu capacity=%lu flags=%x\n", i, id,
                     (unsigned long)(desc.address - (uintptr_t)local), (unsigned long)desc.size,
                     (unsigned long)queue[i].buffer_size, desc.flags);
+#endif
             return -EIO;
         }
         uint32_t offset = (uint32_t)(desc.address - (uintptr_t)local);
@@ -408,6 +521,9 @@ static void notify_host(uint32_t id)
     int result = import_completions(0);
     if (!result) result = import_completions(1);
     if (result) {
+#if !BTH_LINK_INSTANCE
+        if (result == DSP_TCM_ASLEEP) return;
+#endif
         link_fault(result);
         return;
     }
@@ -442,7 +558,7 @@ static int send_token(uint32_t token)
 #if BTH_LINK_INSTANCE
     dsp_write(SET, RX_BIT);             /* hal_cmu_bth2m55_set, AP to BTH */
 #else
-    dsp_write(SET, 8);
+    dsp_write(SET, 8);                 /* the physical doorbell is also the DSP's wake source */
 #endif
     return 0;
 }
@@ -473,7 +589,18 @@ static void tx_irq(void)
     /* send_token has a second caller in an interrupt: returns_check, in the tick, which pre-empts this line's priority.
      * Inside the lock the tick waits, so the two never share a record or step the write index back (short pass N1). */
     unsigned flags = dsp_lock();
+#if !BTH_LINK_INSTANCE
+    uint16_t before = ap_write;
+#endif
     drain_tx();
+#if !BTH_LINK_INSTANCE
+    /* hal_rmt_ipc_tx_irq_handler_by_chan repeats the kick if the ACK
+     * covered only part of the physical ring. A new record already rang.
+     */
+    uint16_t read = ((volatile struct phys_control *)&ap)->read;
+    if (read >= CHANNEL_DEPTH) link_fault(-EBADMSG);
+    else if (ap_write == before && read != ap_write && !dsp_link_error()) dsp_write(SET, 8);
+#endif
     dsp_unlock(flags);
 }
 
@@ -505,27 +632,22 @@ static volatile struct phys_control *peer_channel(uint32_t address)
         peer_control = address;
         peer_list = list;
         peer_depth = depth;
+#if BTH_LINK_INSTANCE
         peer_records = dsp_memory(peer_ram(list, bytes));
+#endif
         link_region(LINK_PEER_CONTROL, address, sizeof(struct phys_control));
         link_region(LINK_PEER_RECORDS, list, peer_ram(list, most) ? most : bytes);
     }
     return peer;
 }
 
-/* hal_rmt_ipc_rx_irq_handler_by_chan and rptun_ops_ap2dsp_recv. Take
- * one snapshot of the producer index so an IRQ has a fixed bound.
- */
+#if BTH_LINK_INSTANCE
+/* Take one snapshot of the producer index so an IRQ has a fixed bound. */
 static void rx_irq(void)
 {
-#if BTH_LINK_INSTANCE
     if (!physical || !(dsp_read(0x400000ec) & RX_BIT)) return;
     dsp_write(0x400001f8, 1);
     (void)dsp_read(0x400001f8);
-#else
-    if (!physical || !(dsp_read(SET) & RX_BIT)) return;
-    dsp_write(CLEAR, RX_BIT);
-    (void)dsp_read(CLEAR);
-#endif
     dsp_barrier();
     if (dsp_link_error()) {             /* an error found elsewhere (the watchdog line, a thread): no more of these */
         quiet();
@@ -559,17 +681,63 @@ static void rx_irq(void)
     }
 
     dsp_barrier();
-#if BTH_LINK_INSTANCE
     dsp_write(0x50000138, RX_BIT);
     (void)dsp_read(0x50000138);
     dsp_barrier();
     if (!dsp_link_error()) dsp_write(0x400001f4, 1);
-#else
-    dsp_write(SET, 1);
-    if (peer && peer->read != peer->write && !dsp_link_error())
-        dsp_write(SET, RX_BIT);          /* the producer advanced while we were acknowledging */
-#endif
 }
+#else
+static void rx_records(void)
+{
+    unsigned flags;
+    if (!rx_begin(&flags)) return;
+    uint32_t address = dsp_read(PEER_CONTROL);
+    volatile struct phys_control *peer = address ? peer_channel(address) : NULL;
+    uint16_t read = peer ? peer->read : 0, write = peer ? peer->write : 0;
+    dsp_tcm_end(flags);
+    if (address && !peer) link_fault(-EBADMSG);
+    if (!peer) return;
+
+    uint32_t control = peer_ram(address, sizeof *peer);
+    uint32_t list = peer_ram(peer_list, sizeof(struct phys_record) * peer_depth);
+    for (;;) {
+        if (read >= peer_depth || write >= peer_depth) {
+            link_fault(-EBADMSG);
+            return;
+        }
+        if (read == write || dsp_link_error() || !rx_begin(&flags)) return;
+        const volatile struct phys_record *record = dsp_memory(list + read * sizeof *record);
+        uint32_t token = record->token, length = record->length;
+        dsp_tcm_end(flags);
+        if (length || (token & PREFIX) != PREFIX)
+            link_fault(-EBADMSG);
+        else if (token == (PREFIX | 0x40))
+            link_fault(-ECONNRESET);
+        else if (token != START_TOKEN && token != (PREFIX | 0x20) && token != (PREFIX | 0x30))
+            notify_host((uint8_t)token == 0xff ? UINT32_MAX : (uint8_t)token);
+
+        if (!rx_begin(&flags)) return;
+        peer = dsp_memory(control);
+        read = (read + 1) % peer_depth;
+        peer->read = read;
+        write = peer->write;
+        dsp_tcm_end(flags);
+    }
+}
+
+static void rx_irq(void)
+{
+    if (!physical || !(dsp_read(SET) & RX_BIT)) return;
+    /* Stock clears data first. A producer advance after the final read
+     * leaves a fresh doorbell for the next IRQ. The ACK is the last step. */
+    dsp_write(CLEAR, RX_BIT);
+    (void)dsp_read(CLEAR);
+    dsp_barrier();
+    if (!dsp_link_error()) rx_records();
+    else quiet();
+    dsp_write(SET, 1);
+}
+#endif
 
 int dsp_link_prepare(void)
 {
@@ -620,8 +788,19 @@ int dsp_link_kick(void)
 #endif
     (void)dsp_read(CLEAR);
     dsp_barrier();
+#if BTH_LINK_INSTANCE
     dsp_write(LINK_CONTROL, bus(&ap));
     dsp_barrier();
+#else
+    unsigned flags;
+    if (!launch_begin(&flags)) return DSP_TCM_ASLEEP;
+    uint32_t control = bus(&ap);
+    dsp_write(LINK_CONTROL, control);
+    dsp_barrier();
+    uint32_t readback = dsp_read(LINK_CONTROL);
+    dsp_tcm_end(flags);
+    if (readback != control) return -EIO;
+#endif
     physical = true;
     dsp_irq_disable(TX);
     dsp_irq_disable(RX);
@@ -770,13 +949,31 @@ int dsp_link_resource(void)
     memset(private_ring, 0, sizeof private_ring);
     for (unsigned i = 0; i < 2; i++) {
         uint32_t align = rings[i].align, count = rings[i].count;
+#if BTH_LINK_INSTANCE
         queue[i].wire = i == 0 ? dsp_memory(mapped[0]) : ap_ring;
+#else
+        queue[i].wire = i ? ap_ring : NULL;
+        queue[i].mapped = mapped[i];
+#endif
         queue[i].wire_da = rings[i].da;
         queue[i].count = count;
         queue[i].ring_size = ring_bytes(count, align);
         queue[i].buffer_size = sizes[i];
         queue[i].used_offset = (16 * count + 2 * (3 + count) + align - 1) & ~(align - 1);
+#if BTH_LINK_INSTANCE
         for (uint32_t n = 0; n < queue[i].ring_size; n++) queue[i].wire[n] = 0;
+#else
+        if (i) memset(ap_ring, 0, queue[i].ring_size);
+        else for (uint32_t n = 0; n < bytes[i];) {
+            uint32_t length = bytes[i] - n > 512 ? 512 : bytes[i] - n;
+            unsigned flags;
+            if (!launch_begin(&flags)) return DSP_TCM_ASLEEP;
+            volatile uint8_t *p = dsp_memory(mapped[i] + n);
+            for (unsigned j = 0; j < length; j++) p[j] = 0;
+            dsp_tcm_end(flags);
+            n += length;
+        }
+#endif
     }
 #if !BTH_LINK_INSTANCE
     link_region(LINK_RING0, rings[0].da, bytes[0]);
@@ -815,7 +1012,50 @@ int dsp_link_resource(void)
     return 0;
 }
 
-/* OpenAMP kicked a virtqueue: mirror its offers and the fields it negotiated, then ring. A no-op once stop has begun. */
+#if !BTH_LINK_INSTANCE
+static void publish_ids(void)
+{
+#ifndef DSP_HOST
+    resource->notify = local_table.rpmsg_vdev.notifyid;
+    resource->accepted = local_table.rpmsg_vdev.gfeatures;
+    resource->ring[0].notify = rx_notify = local_table.rpmsg_vring0.notifyid;
+    resource->ring[1].notify = tx_notify = local_table.rpmsg_vring1.notifyid;
+    dsp_barrier();
+    if (seeded) resource->status = local_table.rpmsg_vdev.status;
+#else
+    rx_notify = resource->ring[0].notify;
+    tx_notify = resource->ring[1].notify;
+#endif
+    mirrored = true;
+}
+
+static bool rx_offers_pending(void)
+{
+    const volatile uint16_t *avail = (const volatile void *)(private_ring[0] + 16 * queue[0].count);
+    return avail[1] != queue[0].offered;
+}
+
+static int seed_rx(void)
+{
+    if (!rx_offers_pending()) return -EIO;
+    do {
+        unsigned flags;
+        if (!launch_begin(&flags)) return DSP_TCM_ASLEEP;
+        int result = publish_offers(0);
+        dsp_tcm_end(flags);
+        if (result) return result;
+    } while (rx_offers_pending());
+
+    unsigned flags = dsp_lock();
+    seeded = true;
+    publish_ids();
+    if (send_token(PREFIX | rx_notify)) pending |= 1;
+    dsp_unlock(flags);
+    return 0;
+}
+#endif
+
+/* OpenAMP kicked a virtqueue. A no-op once stop has begun. */
 static int link_notify(uint32_t id)
 {
     if (id == UINT32_MAX) id = 0xff;
@@ -825,6 +1065,7 @@ static int link_notify(uint32_t id)
         dsp_unlock(flags);
         return 0;
     }
+#if BTH_LINK_INSTANCE
     int result = publish_offers(0);
     if (!result) result = publish_offers(1);
     if (!result) {
@@ -850,6 +1091,22 @@ static int link_notify(uint32_t id)
     if (result) link_fault(result);
     dsp_unlock(flags);
     return result;
+#else
+    publish_ids();
+    if (id == rx_notify) {
+        if (seeded && rx_offers_pending()) returns_watch();
+        dsp_unlock(flags);
+        return 0;
+    }
+    int result = publish_offers(1);
+    if (!result && send_token(PREFIX | id)) {
+        if (id == tx_notify) pending |= 2;
+        else result = -ENOBUFS;
+    }
+    if (result) link_fault(result);
+    dsp_unlock(flags);
+    return result;
+#endif
 }
 
 #ifndef DSP_HOST
@@ -1026,6 +1283,12 @@ static void returns_check(void)
 {
     unsigned flags = dsp_lock();
     if (physical && live && !dsp_link_error()) {
+#if !BTH_LINK_INSTANCE
+        if (!seeded) {
+            dsp_unlock(flags);
+            return;
+        }
+#endif
         if (!mirrored || !worker_resting()) {
             if (returns_tries < UINT8_MAX) returns_tries++;
 #if BTH_LINK_INSTANCE
@@ -1034,10 +1297,33 @@ static void returns_check(void)
 #endif
             returns_arm(returns_tries < 16 ? 1 : 10);
         } else {
+#if BTH_LINK_INSTANCE
             uint16_t before = queue[0].offered;
             int result = publish_offers(0);
             if (result) link_fault(result);
             else if (queue[0].offered != before && send_token(PREFIX | rx_notify)) pending |= 1;
+#else
+            if (rx_offers_pending()) {
+                unsigned tcm_flags;
+                if (dsp_tcm_begin(&tcm_flags)) {
+                    int result = publish_offers(0);
+                    dsp_tcm_end(tcm_flags);
+                    return_denied = false;
+                    if (result) link_fault(result);
+                    else {
+                        if (send_token(PREFIX | rx_notify)) pending |= 1;
+                        if (rx_offers_pending()) returns_arm(1);
+                    }
+                } else {
+                    dsp_tcm_denied(DSP_TCM_RETURN);
+                    uint32_t now = boot_time_ms();
+                    if (!return_denied) return_denied_at = now;
+                    return_denied = true;
+                    if (now - return_denied_at >= 2000) link_fault(DSP_TCM_ASLEEP);
+                    else returns_arm(1);
+                }
+            }
+#endif
         }
     }
     dsp_unlock(flags);
@@ -1053,6 +1339,9 @@ static void returns_due(wdparm_t arg)
 
 static void returns_watch(void)
 {
+#if !BTH_LINK_INSTANCE
+    if (return_denied) return;         /* the refusal already scheduled the next tick */
+#endif
     returns_tries = 0;
     returns_arm(1);
 }
@@ -1091,6 +1380,10 @@ int dsp_link_start(void)
 #endif
     if (!result) {
         running = true;
+#if !BTH_LINK_INSTANCE
+        result = seed_rx();
+        if (result) return result;
+#endif
         dsp_log(LINK_LOG "virtio ids=%08lx/%08lx features=%08lx status=%02x\n",
                 (unsigned long)resource->ring[0].notify, (unsigned long)resource->ring[1].notify,
                 (unsigned long)resource->accepted, resource->status);
@@ -1111,6 +1404,9 @@ int dsp_link_stop(void)
     unsigned flags = dsp_lock();
     bool was_physical = physical, was_running = running;
     physical = running = live = mirrored = false;
+#if !BTH_LINK_INSTANCE
+    seeded = return_denied = false;
+#endif
     returns_cancel();
     dsp_irq_detach(RX);
     dsp_irq_detach(TX);
@@ -1122,7 +1418,9 @@ int dsp_link_stop(void)
         dsp_write(CLEAR, RX_BIT | TX_ACK | 9);
 #endif
         (void)dsp_read(CLEAR);
+#if BTH_LINK_INSTANCE
         dsp_write(LINK_CONTROL, 0);
+#endif
         dsp_barrier();
     }
     dsp_unlock(flags);
@@ -1164,7 +1462,9 @@ int dsp_link_stop(void)
     ap_write = 0;
     peer_control = peer_list = 0;
     peer_depth = 0;
+#if BTH_LINK_INSTANCE
     peer_records = NULL;
+#endif
     dsp_unlock(flags);
     return result;
 }

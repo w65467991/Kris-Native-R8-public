@@ -774,12 +774,9 @@ enum { ISPI = 0x4000a000, ISPI_PMU = 0x802, MEMSC2 = CMU + 0xc8 };
 static bool pmu_ready;
 
 /* chip 0 = PMU; the others share the bus and the framing (hal_analogif_reg_read: chip select bits 7..10). */
-static int pmu_transfer(unsigned chip, uint32_t word, uint32_t *reply)
+static int pmu_begin(unsigned chip, uint32_t *state)
 {
-    int error = -ETIMEDOUT;
-    uint32_t state;
-
-    if (!hardware_lock(MEMSC2, &state))                                  /* somebody else's transfer may be on the bus */
+    if (!hardware_lock(MEMSC2, state))                                  /* somebody else's transfer may be on the bus */
         return -EAGAIN;
     if (!pmu_ready) {
         IO_REG(CMU + 0x10) = 0x2000;
@@ -796,13 +793,24 @@ static int pmu_transfer(unsigned chip, uint32_t word, uint32_t *reply)
         pmu_ready = true;
     }
     IO_REG(ISPI + 0x04) = ISPI_PMU | chip << 7;                          /* chip select */
+    return 0;
+}
+
+static int pmu_frame(uint32_t word, uint32_t *reply)
+{
+    int error = -ETIMEDOUT;
     for (unsigned i = 0; i < 16 && (IO_REG(ISPI + 0x0c) & 4); i++)       /* drop stale words */
         (void)IO_REG(ISPI + 0x08);
     if (reply)
         IO_REG(ISPI + 0x20) = 0xffffffff;
     IO_REG(ISPI + 0x30) = 0;
     IO_REG(ISPI + 0x08) = word;
-    for (unsigned i = 0; i < 20000; i++) {
+    /* The old timeout allowed 20,000 polls. The busy path has seven instructions
+     * (load, two bit tests and branches, decrement, branch). Use 52 MHz and one
+     * cycle per instruction for its nominal budget, independent of AP level. */
+    enum { FAST_LIMIT = (20000 * 7 * 6 + 51) / 52, SLOW_LIMIT = 46 };
+    uint32_t fast = IO_REG(CMU + 0x288), slow = IO_REG(AON + 0x50);
+    do {
         uint32_t status = IO_REG(ISPI + 0x0c);
         if ((status & 4) && !(status & 0x10)) {
             uint32_t value = IO_REG(ISPI + 0x08);
@@ -811,8 +819,46 @@ static int pmu_transfer(unsigned chip, uint32_t word, uint32_t *reply)
             error = 0;
             break;
         }
-    }
+    } while (IO_REG(CMU + 0x288) - fast < FAST_LIMIT && IO_REG(AON + 0x50) - slow < SLOW_LIMIT);
+    return error;
+}
+
+static void pmu_end(uint32_t state)
+{
     IO_REG(MEMSC2) = 1;
+    io_irq_restore(state);
+}
+
+static int pmu_transfer(unsigned chip, uint32_t word, uint32_t *reply)
+{
+    uint32_t state;
+    int error = pmu_begin(chip, &state);
+    if (error) return error;
+    error = pmu_frame(word, reply);
+    pmu_end(state);
+    return error;
+}
+
+int io_syspll_read(uint16_t words[4])
+{
+    /* Chip 2, page 3, with the AON lock before MEMSC 2 as in analog.c and bt.c. */
+    const uint32_t lock = AON + 0x108;
+    const unsigned regs[] = { 0x6e, 0x6f, 0x70, 0x68 };
+    uint32_t state, bus;
+    if (!hardware_lock(lock, &state)) return -EAGAIN;
+    int error = pmu_begin(2, &bus);
+    if (!error) {
+        error = pmu_frame(0xa030u << 2, NULL);
+        for (unsigned i = 0; !error && i < sizeof regs / sizeof *regs; i++) {
+            uint32_t reply;
+            error = pmu_frame(1u << 28 | regs[i] << 18, &reply);
+            if (!error) words[i] = reply >> 2;
+        }
+        int restore = pmu_frame(0xa000u << 2, NULL);
+        if (!error) error = restore;
+        pmu_end(bus);
+    }
+    IO_REG(lock) = 1;
     io_irq_restore(state);
     return error;
 }

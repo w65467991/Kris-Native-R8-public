@@ -37,8 +37,8 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     host = ['cc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-DBSP_TEST', '-DBSP_HOST', f'-I{BSP}', HERE / 'host.c', *SOURCES]
     target = ['-std=gnu11', '-O2', '-ffreestanding', '-nostdlib', '-fno-builtin', '-mcpu=cortex-m7', '-mthumb',
-              '-mfloat-abi=hard', '-mfpu=fpv5-d16', '-Wall', '-Wextra', '-Werror', '-DBSP_TEST', f'-I{HERE / "shim"}', f'-I{BSP}', HERE / 'target.c',
-              *SOURCES, '-T', HERE / 'target.ld']
+              '-mfloat-abi=hard', '-mfpu=fpv5-d16', '-Wall', '-Wextra', '-Werror', '-DBSP_TEST', '-DDISPLAY_SYSFREQ_TEST', f'-I{HERE / "shim"}', f'-I{BSP}', HERE / 'target.c',
+              *SOURCES, BSP / 'sysfreq.c', '-T', HERE / 'target.ld']
     bth = build / 'bth-drivers.elf'
     for command in ([*host, '-fsanitize=address,undefined', HERE / 'test_logic.c', '-lm', '-o', build / 'test_logic'],
                     [*host, '-shared', '-fPIC', '-lm', '-o', build / 'logic.so'],

@@ -10,10 +10,33 @@ enum { DSP_OPUS_BYTES = AUDIO_DSP_OPUS_BYTES, DSP_LICENCE_BYTES = 128, DSP_ANSWE
 #define DSP_HOLD_SECONDS 5
 #endif
 
+void audio_dsp_init(void);
 int audio_dsp_stage(void);
 #if BSP_DSP_TRIAL
 int audio_dsp_capture_trial(unsigned seconds, void (*rung)(unsigned step, int result));
+int audio_dsp_serve_trial(unsigned seconds, unsigned channels, enum audio_pickup pickup,
+                          void (*rung)(unsigned step, int result));
+struct dsp_serve_report {
+    const char *why;
+    unsigned n, opens, ap[3], stamp[3], slow, waits;
+    int error, takeover;
+    uint32_t open_ms, attach_ms, end_ms, window_ms;
+    unsigned long frames, handed, drained, overrun, bytes, gaps, ts_gaps;
+    unsigned ch, odd;
+    unsigned long refused;
+    unsigned kind, switches;
+    unsigned long two_ms, two_frames, two_handed, one_ms;
+    unsigned two_rate;
+};
+void audio_dsp_serve_rate(unsigned rate);
+void audio_dsp_serve_report(struct dsp_serve_report *out);
+void audio_dsp_serve_sent(int result);
+void audio_dsp_serve_error(int error);
+void audio_dsp_trial_local(bool active);
 bool audio_dsp_trial_cancelled(void);
+#ifdef DSP_HOST
+unsigned audio_dsp_trial_waiters(void);
+#endif
 void audio_dsp_trial_stopped(void);
 #else
 int audio_dsp_trial(void (*rung)(unsigned step, int result));

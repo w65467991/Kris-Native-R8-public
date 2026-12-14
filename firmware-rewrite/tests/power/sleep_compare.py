@@ -189,7 +189,7 @@ def ours_run(elf, fill, wfis, before=None, at_wfi=None):
 SKIPPED = {0x40000194, 0x40000290, 0x40000074,
            0x400000c8, 0x40080100}                  # the hardware locks of the PMU's bus and of pads and clocks: taken and given back
 TRANSFER = ('hal_spi_', 'hal_ispi_', 'hal_analogif', 'get_frame_bytes', 'pmu_transfer', 'hardware_lock', 'io_analog', 'io_pmu',
-            'hal_memsc')
+            'pmu_begin', 'pmu_frame', 'pmu_end', 'hal_memsc')
 
 
 def writes(m, where):
@@ -254,6 +254,11 @@ def compare(elf, test_elf=None, silent=False):
         check(f'{fill:#x}: analog accesses', a == b, f'\n    stock {a}\n    ours  {b}')
         if not quiet:
             print(f'{fill:#010x}: {len(ours)} writes and {len(b)} analog accesses as the stock\'s, in its order')
+
+    blocked, _, slept = ours_run(elf, 0, wfis, lambda m: m.put(m.address('sleep_test_sysfreq'), 1))
+    check('sysfreq hold vetoes deep sleep before PMU or clock stores', not slept and not writes(blocked, ours_where))
+    if not quiet:
+        print('SYSPLL or system clock hold vetoed deep sleep')
 
     # After the wake-up ours reads the PSRAM's DLL (hardware review): not locked means a reset, moved means no more deep sleep;
     # a canary word that changed means RAM was lost: noted, no more deep sleep.

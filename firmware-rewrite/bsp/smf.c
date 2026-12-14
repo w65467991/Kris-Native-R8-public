@@ -46,7 +46,7 @@ enum { AP = 1, AP_BIT = 1 << AP, DSP_BIT = 1 << PEER };
 enum { REGISTERED = 0xe, READY = 0xf, ICS_BYTES = 0xab8, HEAD_BYTES = 8 };
 enum { MAGIC = 0xbe5be5beu, SCRIPT_BYTES = 0x5000, MAX_LOGGED = 4 };
 enum { ADD = 0x90, REMOVE = 0x92, SET = 0x94, GET = 0x96, ALLOC = 0x20, FREE = 0x22,
-       DEVICE = 0xf3, NOTIFY = 0xff, SUCCESS = 0x20, OPTIONS = 0x40,
+       JOB = 0xf1, DEVICE = 0xf3, NOTIFY = 0xff, SUCCESS = 0x20, OPTIONS = 0x40,
        TIMEOUT_MS = 1000, RX_COUNT = 8, RPMSG_PAYLOAD = 496, PENDING = 1 };
 
 #if !SMF_BTH_INSTANCE
@@ -66,7 +66,8 @@ static uint8_t counter, vad_sequence;
 static const char vad_name[8] = BTH_STREAM_NAME;
 #else
 static bool capture, codec_running, source_requested, removing, codec_failed;
-static unsigned events;
+static unsigned events, set_replies, jobs, unknown, refused, invalid;
+static bool pool_name_logged;
 static uint8_t counter, source_sequence, recorder_sequence;
 #endif
 static struct received { size_t size; uint8_t data[RPMSG_PAYLOAD]; } inbox[RX_COUNT];
@@ -350,6 +351,9 @@ int smf_receive(const uint8_t *data, size_t size)
     dsp_unlock(flags);
     if (!capturing && type != SET && type != GET + 1)
         log_message(data, size, type, result ? "invalid" : "media");
+    /* During a capture this ends the link: say which message did it. */
+    if (result && capturing && invalid++ < 4)
+        dsp_log("D2 invalid smf=%03x length=%u size=%u errno=%d\n", type, length, (unsigned)size, result);
     if (result) return result;
     message = true;
     return 0;
@@ -412,6 +416,8 @@ void smf_capture_end(void)
     dsp_unlock(flags);
 }
 #if BSP_DSP_TRIAL
+void smf_trial_reset_set_replies(void) { set_replies = 0; }
+
 void smf_trial_capture_end(void)
 {
     unsigned flags = dsp_lock();
@@ -558,6 +564,12 @@ static int receive_media(uint8_t *data, size_t size)
 #if !SMF_BTH_INSTANCE
     case GET + 1:
         if (!matches(&param, data)) return 0;
+        /* ProcessAsync 0x1057069c / 0x1049b66c (1.0.4.12 / 1.0.7.22) echoes a refused Get's
+         * 60-byte request. The body at +48 is still the path. */
+        if (!(data[7] & SUCCESS)) {
+            param.result = -ECANCELED;
+            return 0;
+        }
         if (size < 48 || get32(data + 44) > SMF_GET_BYTES || size != 48 + get32(data + 44) ||
             get32(data + 8) || get32(data + 12) || get32(data + 16) || get32(data + 20) ||
             get32(data + 24) != shared_address(GET_SIGNAL) || get32(data + 28) ||
@@ -566,14 +578,20 @@ static int receive_media(uint8_t *data, size_t size)
             return -EBADMSG;
         memcpy(shared() + GET_REPLY, data + 48, size - 48);
         put32(shared() + GET_SIGNAL, size - 48);
-        param.result = data[7] & SUCCESS ? 0 : -ECANCELED;
+        param.result = 0;
         return 0;
     case ALLOC + 1: {
         if (!matches(&pool, data)) return 0;
         uint8_t *original = shared() + POOL_REQUEST;
-        if (size != 48 || ext != 2 || get32(data + 16) != shared_address(POOL_REQUEST) ||
-            get32(data + 20) || memcmp(data + 24, recorder_name, sizeof recorder_name))
+        /* The stock copies the answer to the cookie pointer when the markers are there (DefaultProcess
+         * 0x10561344 / 0x1048c314) and checks nothing else. The length, the form and our own pointer stay checked:
+         * they decide where the copy goes. The echoed name decides nothing, so a different one is logged, not refused. */
+        if (size != 48 || ext != 2 || get32(data + 16) != shared_address(POOL_REQUEST) || get32(data + 20))
             return -EBADMSG;
+        if (memcmp(data + 24, recorder_name, sizeof recorder_name) && !pool_name_logged) {
+            pool_name_logged = true;
+            dsp_log("D2 pool reply name differs\n");
+        }
         memcpy(original, data, size);
         put32(original + 8, 0x7a7a7a7a);
         put32(original + 12, 0x7a7a7a7a);
@@ -593,6 +611,28 @@ static int receive_media(uint8_t *data, size_t size)
     case NOTIFY:
         return notify(data, size, body);
 #if !SMF_BTH_INSTANCE
+    case 0x031:
+    case 0x033:
+        /* StreamClient::Process 0x1056e67c / 0x1049964c (1.0.4.12 / 1.0.7.22) takes hook replies. */
+        return 0;
+    case SET + 1:
+        /* The peer's stream server answers every Set: StreamServer::Process 0x1056d7f4 calls Set and then always
+         * MsgClientBase::Response 0x1056163c (1.0.4.12 names; response bit, routing swapped, length kept, flags
+         * bit 5 = the Set's result). The stock AP takes the answer and does nothing with it: StreamClient::Process
+         * 0x1056e604 / 0x104995d4, jump table entry x5 = return 1. Nothing waits for it; the status GET says what
+         * the Set did. Seen on the glasses in image 211: 095, id 1d, selector 01, flags 20, 212 bytes. */
+        if (set_replies++ < 4)
+            dsp_log("D2 set reply id=%02x selector=%02x flags=%02x len=%u\n", data[5], data[6], data[7], (unsigned)size);
+        return 0;
+    case FREE + 1:
+        /* MsgClientPool::Process 0x10565ede hands both pool answers to MsgClientBase::DefaultProcess 0x10561344,
+         * which does nothing for an answer that carries no waiter. Our free carries none. */
+        return 0;
+    case JOB:
+        /* StreamClient::Job 0x1056f894: JobHold or JobRelease on the AP's own SMF background objects, no answer.
+         * R8 has no such objects (known deviation). */
+        if (jobs++ < 4) dsp_log("D2 job action=%02x\n", data[6]);
+        return 0;
     case ADD:
     case REMOVE:
     case GET:
@@ -605,10 +645,16 @@ static int receive_media(uint8_t *data, size_t size)
 #endif
     }
 #if !SMF_BTH_INSTANCE
-    dsp_log("D2 unsupported smf=%03x id=%02x action=%02x flags=%02x len=%u\n",
-            command, data[5], data[6], data[7], (unsigned)size);
-#endif
+    /* A message no stock service takes is dropped: MsgService::ProcessAsync 0x1057069c gets -1 from every
+     * service, MsgService::Process 0x10570744 queues it, ProcessSync 0x1057064c ends in DefaultProcess. It ends
+     * nothing there, so it ends nothing here (image 211 lost its capture to this line). */
+    if (unknown++ < 8)
+        dsp_log("D2 unsupported smf=%03x id=%02x action=%02x flags=%02x len=%u\n",
+                command, data[5], data[6], data[7], (unsigned)size);
+    return 0;
+#else
     return -ENOTSUP;
+#endif
 }
 
 int smf_poll(void)
@@ -631,6 +677,12 @@ int smf_poll(void)
         count--;
         dsp_unlock(flags);
         int result = receive_media(item.data, item.size);
+#if !SMF_BTH_INSTANCE
+        /* Header fields only: the body of a Get answer is the challenge. */
+        if (result && refused++ < 4)
+            dsp_log("D2 refused smf=%03x id=%02x action=%02x flags=%02x len=%u errno=%d\n",
+                    get16(item.data) & 0xfff, item.data[5], item.data[6], item.data[7], (unsigned)item.size, result);
+#endif
 #if SMF_BTH_INSTANCE
         if (result && result != -EPIPE) log_bth_message(item.data, item.size, get16(item.data) & 0xfff);
         if (result && removing) {
@@ -776,7 +828,7 @@ int smf_set(uint8_t id, uint8_t selector, const uint8_t *value, size_t size)
     return transmit(data, length);
 }
 
-int smf_fifo_alloc(uint32_t *address)
+int smf_fifo_alloc(uint32_t *address, uint32_t *allocated)
 {
     uint8_t *data = shared() + POOL_REQUEST;
     memset(data, 0, 48);
@@ -802,14 +854,16 @@ int smf_fifo_alloc(uint32_t *address)
         return -EBADMSG;
     }
     *address = at;
+    *allocated = size;
     return 0;
 }
 
 int smf_fifo_free(uint32_t address)
 {
+    /* In 1.0.4.12 / 1.0.7.22 ShmFifo::Close (0x10562dfc / 0x1048ddcc) passes a null name
+     * to the pool Free (0x1056608c / 0x1049105c). */
     uint8_t data[24] = {0};
     header(data, FREE, sizeof data, 0, 0, 0);
-    memcpy(data + 8, recorder_name, 8);
     put32(data + 16, address);
     put32(data + 20, address & 0x80000000u ? UINT32_MAX : 0);
     return transmit(data, sizeof data);

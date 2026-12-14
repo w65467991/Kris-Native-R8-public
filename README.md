@@ -1,4 +1,4 @@
-# Kris Native R8
+# Kris Native R8 · V217 试验分支
 
 雷鸟 RayNeo iO 的**独立 NuttX 固件**。应用处理器（AP）从源码构建，眼镜可以自行绘制首页和应用菜单，也能在 iPhone 接管页面时显示手机传来的画面。配套 App 和基于原厂系统的 R111 改版位于 [Lens Native](https://github.com/w65467991/lens-native-public)。
 

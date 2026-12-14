@@ -127,8 +127,8 @@ The stock writes 264 registers, 187 of them we do not. Of these 187 the second s
 |---|---|---|
 | 0x40000270, 274, 278, 27C, 1B8, 068 | `hal_cmu_sys_periph_dma_cfg3_req_init` and neighbours: which device asks which DMA line | `audio.c` sets its own line (0x270); nobody else uses DMA0 |
 | 0x40080094, 148, 9C, 0EC, 0x4008516C | `hal_psc_init` makes a whole-system RAM call for banks 24–47 at `0x101954f8`. At `0x101954c0–0x101954de` it assigns banks 24–39 to the DSP mask. `hal_psc_sys_dsp_enable` at `0x10195330` uses that mask for its active/sleep calls. (stock-audio part 1, PROVEN) | our core's banks are 0..23 (`hal_psc_m55c0_init_ram_ret_mask`) and stay as they are. The others stay on: some more current, how much is UNKNOWN |
-| 0x4008517C, last two steps | `hal_psc_usbpll_enable`: the second PLL | off in our image. Display has a PLL of its own and starts it; the NAND's fast clock may need this one (UNKNOWN), its driver then takes the slow clock. **Who selects a clock from it must start it** |
-| 0x40190004, 014 | NOR driver: read mode and divider | we run with the second stage's mode: LIKELY slower than the stock's, not measured |
+| 0x4008517C, last two steps | `hal_psc_usbpll_enable`: the second PLL | USBPLL stays off in R8. The display uses SYSPLL 1, shared with PSRAM and the high system clock. The dependency of NAND's fast mode on USBPLL remains **UNKNOWN**. The storage driver can fall back to the slow clock. |
+| 0x40190004, 014 | NOR driver: read mode and divider | NOR0 XIP inherits BOOT2's mode and sample timing. NOR1 has a separate CMU source field and storage calibrates its own read timing. The rates remain **UNKNOWN**. |
 | 0x40080038 bits 3..0, 0A8, 1A0 | clears the hardware boot mode, wake-up vector for deep sleep, JTAG clock | not used |
 
 A model's registers say what both programs write, not whether the silicon needs it.
@@ -178,21 +178,46 @@ fixed reservations. The NuttX heap uses AP DTCM. The linker and the analog tests
 | 0x40080050 | 16384 Hz by the stock's arithmetic, trimmed by `hal_sys_timer_calib` 0x114A9C. 16000 in the emulator | rate on the silicon UNKNOWN until measured |
 | SysTick, external source | the slow clock: the stock writes CTRL = 2 (`hal_systick_timer_setup` 0x105DA23C) | PROVEN (code) |
 | SP805 watchdog | 16384 Hz (`hal_wdt_set_timeout_ms` 0x105C1478) | PROVEN (code) |
-| core | **52 MHz**, as BOOT2 leaves it. We set nothing | PROVEN in the code of 1.0.7.22's BOOT2; the one in the glasses may be older. Measured at every start |
+| core | BOOT2 level 11 (0x0b), nominal 52 MHz class | **PROVEN** selector in 1.0.7.22 BOOT2. Measure the actual core frequency at startup |
 
-**Core clock.** BOOT2's `hal_cmu_setup` 0x10045E6C sets level 7 and at its end asks for level 11 (`hal_sysfreq_req(0, 11)` at 0x10045EDC). No other
-call of either function lies on the way to our entry, and the lowest allowed level (0x201031B7) is 0. Levels and clocks: `nuttx_freq2besindex`
-0x1057CD84 of the stock: 7 = 26, 11 = 52, 13 = 78, 15 = 104, 19 = 208 MHz. So 52 MHz are there when our AP starts and stay. The start-up line prints
-`core` and `clock`: MHz = 6 * core / clock; the record keeps both.
+BOOT2's `hal_cmu_setup` 0x10045e6c asks for level 11 at 0x10045edc in 1.0.7.22. The stock DVFS mapper at
+0x1057cd84 assigns nominal classes of 26, 52, 78, 104 and 208 MHz to levels 7, 11, 13, 15 and 19. The recorder also
+labels level 19 “192M”. The startup `core` and `clock` counter deltas give MHz as `6 * core / clock`. Both deltas are retained.
 
-| user | needs | with 52 MHz |
-|---|---|---|
-| microphones, two channels of Opus | "more than half of 48 MHz" (`audio.md`) | about half the processor, for as long as the stream is open |
-| a page drawn by `kris_graphics.c` | not measured | - |
-| everything else | interrupts | `up_idle()` waits with WFI |
+Stock `pmu_sys_freq_config` (0x113ab0 / 0x113d34) adds a digital rail demand of 0x08 for levels 13–15,
+which use the crystal family. Levels 16–19 use SYSPLL and change that demand to 0x10 or 0x20.
+The HiFi4 and APC1 getters also decode the system selector. Their actual clock rates and the LCDC bus margin remain **UNKNOWN**.
 
-104 MHz would need `pmu_sys_freq_config` 0x113AB0 first: from level 13 on it raises the core voltage through the PMU, whose type in these glasses is
-UNKNOWN. Nobody does that yet. If the microphone stream is late on the glasses (`loadMax` in its report), this is the step to take.
+### System clock level
+
+`bsp/sysfreq.c` decodes the BOOT2 floor from CMU+0x60, serializes 64 per-user votes, and applies the highest revised level.
+A tied vote becomes top. Releasing the top vote rescans in user order. Stock's governor is at 0x114744 / 0x1149c8.
+The recorder uses user 0x1d and level 0x13. BOOT2's verified PSRAM hold (SYSPLL user 11) and any inherited NOR PLL selection
+keep SYSPLL up. LCDC pixel and command clocks take users 6 and 13 and retain them across gating.
+
+The module never writes the PMU. A raise requires the rail BOOT2 leaves on the owner's glasses, as image 213 read it
+(docs/TRIAL-213-RESULT.md): PMU id 18f0/0650, mode 0x43 in 0x4a and 0x15, and 0x0d & 0x0fff = 0x299, 0x46 = 0x4c84,
+0x74 & 0xff = 0x84, 0x115 = 0x5a8e, 0x72 & 0x3fff = 0x198e. It also requires the SYSPLL's number (2c6e 9ba6, 2c6f 20c4,
+2c70 bit 0 clear, 2c68 0), PSRAM on the PLL, a running timer and the lock. Anything else returns `-EIO` with the two
+`sysfreq refused why=profile` lines and changes nothing.
+
+Three of those rail fields equal the stock's row 4, where its AP runs the recorder (PSRAM's standing vote 0x800 wins over the
+system's 0x10; stock-audio-study part 19 §2). The digital buck is BOOT2's own type-6 floor 0x84 in both words, where the
+stock's AP applies 0x75 after its PMU open. R8 never lowers it: known deviation 18 in audio-dsp.md. 0x84 is above rows 3, 4
+and 5, so it covers the level. `tests/sysfreq/compare.py` runs the stock's PMU step with the live trims (da = ds = 0,
+module-10 trims 5): on row 4, the recorder's vote and its release change no word, and the step only rewrites 0x0d and 0x72
+with the values they hold, which R8 skips. On BOOT2's rail it would lower 0x46 and 0x74 to 0x75.
+
+A lowering reads nothing first, as the stock's does. A bad inherited level returns `-EIO`. Masked or interrupt context
+returns `-EBUSY`. The AP verifies the lock before moving the mux, and uses a full local IRQ mask for the ITCM stores and
+readback. A transition is held to the NOR clock fields as they are when it begins. A mux that does not verify rolls back
+at once; an unverified rollback resets through the retained fault path.
+The optional deep-sleep admission check excludes an in-flight change, a vote above the floor or a non-standing PLL holder.
+
+The DSP log prefixes the module's lines with `D2`. `sysfreq init` records the inherited selector and ownership.
+`sysfreq refused why=profile` reports PMU identity, mode, live codes, fuse words, clock registers and the SYSPLL words.
+`sysfreq mux` records selector, divider and PSRAM source readback. `sysfreq clock khz=… level=…` reports DWT cycles over
+32 nominal 16,384 Hz AON ticks at init and after a clock change. Zero indicates that the sample could not establish a rate.
 
 The system tick is a SysTick interrupt about every millisecond that asks the 6 MHz counter how many ticks are due. So NuttX's time is right
 whatever the slow clock does. R7 counted core clocks with a reload for 16 kHz: on the silicon that is an interrupt every 16 core cycles.

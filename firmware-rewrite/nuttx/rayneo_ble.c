@@ -24,6 +24,9 @@
 #if defined(BSP_DSP) && BSP_DSP && BOOT_TRIAL
 #include "kris_lens.h"
 #endif
+#if defined(BSP_DSP_TRIAL) && BSP_DSP_TRIAL
+#include "dsp.h"
+#endif
 
 enum
 {
@@ -131,7 +134,15 @@ static void trial_link_received(void)
 
 static void trial_link_watch(void)
 {
+#if defined(BSP_DSP_TRIAL) && BSP_DSP_TRIAL
+    /* 215: in a serve window the phone is the app in local mode, which may write nothing while it only listens. The window bounds itself
+       (dsp_trial_serving() is false at most its seconds + 10 s after it opened), and the 90 s count starts again when it ends. */
+    bool serving = dsp_trial_serving();
+#else
+    bool serving = false;
+#endif
     pthread_mutex_lock(&lock);
+    if (serving && trial_armed) trial_rx_at = boot_time_ms();
     bool expired = trial_armed && boot_time_ms() - trial_rx_at >= 90000;
     if (expired) trial_armed = false;
     pthread_mutex_unlock(&lock);
@@ -1183,6 +1194,11 @@ static void event(const uint8_t *p, size_t size)
                 ble.credits = (uint16_t)(total > status.acl_count ? status.acl_count : total);
                 status.in_flight = status.acl_count - ble.credits;
                 status.completed += done;
+#if defined(BSP_DSP) && BSP_DSP && BOOT_TRIAL
+                /* 216: the peer's link layer took our notifications. An app that only listens writes nothing for minutes, and the
+                   watch ended that trial at 90 s although the link was up (RX counts kept rising). A gone phone completes nothing. */
+                if (done) trial_link_received();
+#endif
             }
         break;
     case 0x3e: if (size) le_event(p, size); break;

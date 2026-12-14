@@ -72,7 +72,7 @@ patched, hooked or called):
 
 | File | Does | From |
 |---|---|---|
-| `dsp.c` | image copy and cache sync, RAM banks, resets, CPU release, watchdog line, stop | Part 1 §1 |
+| `dsp.c` | write-through image staging and uncached readback, RAM banks, resets, CPU release, sleep and wake IRQs, watchdog and stop | Part 1 §1 |
 | `dsp_link.c` | the BES tunnel as a NuttX `rptun` device (host role); NuttX's rptun and OpenAMP above it | Part 1 §2 |
 | `smf.c` | ICS block, script pointer, endpoint, message framing, stream add / remove, GET / SET, device requests, events | Parts 1 §2, 2 §2–3, 3 §3–4 |
 | `audio_dsp.c` | staging the libraries, the licence exchange, capture streams and up modes, draining the FIFO | Parts 1 §3–4, 2 §3–5 |
@@ -81,10 +81,10 @@ patched, hooked or called):
 
 Decisions:
 
-- **NuttX rptun + OpenAMP, not a transport of our own.** The DSP's side is NuttX + OpenAMP; the stock AP's side matches
-  NuttX 12.10.0's `drivers/rptun` (Part 1). Using the same code on our side removes a class of ring and name-service
-  mistakes that we could only find on the glasses. Cost: two source archives more in `build_nuttx.py` (digests
-  pinned) and some tens of KiB.
+- **NuttX rptun and OpenAMP.** Stock hands the live rings to OpenAMP. R8 uses NuttX 12.10.0's
+  `drivers/rptun` and OpenAMP with validated private ring mirrors and coalesced kicks when the physical ring
+  fills. IRQ 79 repeats a kick while physical records remain (`0x105bd378` / `0x104e8a20`). The two source
+  archives are pinned in `build_nuttx.py`.
 - **SMF is ours.** There is no source; the wire format is in Parts 1–3. Only what the capture and wake paths use.
 - **`audio.h` stays the interface.** `audio_start(source, pickup)` keeps its meaning; a backend is chosen at start:
   DSP when it is up and licensed, "Alone" otherwise, and the status says which. `AUDIO_BOTH` = 0x1c, up mode 2
@@ -94,8 +94,8 @@ Decisions:
 - **The script stays the stock's** (`smf.json` at 0x30fd0000 on the glasses). 1.0.7.22's script differs for streams
   we do not use first (0x1e, 0x64); if V026 needs it, the AP can publish a copy of its own, since the DSP takes the
   pointer from the ICS block.
-- **Everything has a time limit and a way out.** No wait on the DSP is unbounded; on any failure the DSP is stopped
-  (reset set, RAM banks off) and "Alone" serves. A trial image runs the stages as a ladder and logs each rung.
+- **Bounded waits and verified stop.** The service attempts to reset and power down a failing DSP. It opens
+  Alone after verifying the hardware stop. A trial image runs the stages as a ladder and logs each rung.
 
 The fixed windows (Part 1 §§1–2) are PSRAM 0x1bc00000–0x1bffffff and 0x1b600000–0x1b6fffff with their uncached
 aliases, ICS 0x23c1d000–0x23c1dfff, tunnel records 0x23c00000–0x23c0032f, the channel pointer pair at 0x20afffa0,
@@ -141,10 +141,10 @@ reader. That finds our own mistakes; it cannot find a wrong reading. D0 is there
 
 | Case | Guard |
 |---|---|
-| The DSP does not come up, or stops answering | every wait bounded; DSP stopped; "Alone"; the rung and the reason in the log |
-| The DSP's watchdog line (IRQ 12) fires | logged, DSP stopped, not restarted in that run |
-| The licence is refused | logged with the status; one channel "Alone"; no retry loop |
-| A request from the DSP that we do not know | answered as the stock answers an unknown one if that is read, otherwise logged and the stream removed |
+| The DSP does not come up, or stops answering | Bounded waits and a logged attempt to stop the peer. Alone requires a verified hardware stop. |
+| The DSP's watchdog line (IRQ 12) fires | Stock logs, clears and masks it (`0x1059d9e4` / `0x104c8c3c`). R8 masks and clears it and latches an error for the worker. |
+| The licence is refused | From D2-C, as the stock: logged with the status (`D2 licence went on`), the capture goes on through the DSP; no retry loop. What the algorithm delivers after a refusal is not read. |
+| A request from the DSP that we do not know | From D2-C, as the stock (read in part 16): logged (`D2 unsupported`, first eight) and dropped; nothing ends. |
 | Our reservations collide with what the DSP uses (Part 1: its MPU and heap are not read) | D1 checks patterns around the reserved windows before and after; a changed pattern stops the ladder |
 | The image does not confirm itself | unchanged: trial images reset after their time and BOOT2 returns to the old firmware |
 
@@ -195,7 +195,7 @@ path. The ladder runs behind the normal trial guard.
 | 8 | Receive name service, bind and send the private ICS offer | 1,000 ms, at 5 ms intervals. NS and ICS send calls return if there is no TX buffer |
 | 9 | See the ICS ready bit 0x10 | 1,000 ms, at 5 ms intervals |
 | 10 | **An observation, not a condition** (review, 2026-12-10): does the DSP send an ordinary SMF message before the AP has asked for anything? One that comes is logged with its first bytes; none within the limit is logged as `result=none` and the ladder goes on. The readings prove the private messages only. A link error or the DSP's watchdog still ends the ladder here | 1,000 ms, at 5 ms intervals. Private messages have their own log entry |
-| 11 | Close rptun, detach IRQs, assert resets and power off both RAM groups | Semaphore waits of up to 100 µs each and up to 10 ms for AXI idle. Reset and bank shutdown continue on timeout |
+| 11 | Close rptun, detach IRQs, assert resets and power off HiFi4 banks 32–39 | Semaphore waits of up to 100 µs each and up to 10 ms for AXI idle. A hardware stop fault aborts the remaining phases. |
 | 12 | Recheck the canaries and get an Alone frame | Three 32-byte reads, up to 300 ms for the worker, one 60 ms audio read |
 
 The first failure ends the DSP portion of the ladder, including a watchdog interrupt on line 12 or peer panic.
@@ -211,11 +211,12 @@ text bytes. Rungs record elapsed time including earlier logging. `tests/glasses/
 
 - **Image identity.** `nuttx_audio.bin` provides 0x164ea0 bytes. The installer fills its first word with
   0xbe57ec1c. Rung 2 allows that word or the erased package word and checks the CRC of the remaining packaged
-  bytes and the header fields. The stock's `dsp_open` copies 0x400000 bytes, which covers other NOR regions and
+  bytes and the header fields. Stock `dsp_open` (`0x1059da14` / `0x104c8c6c`) copies 0x400000 bytes and synchronizes L1 explicitly
+  (`0x11453c` / `0x1147c0`). Its copy covers other NOR regions and
   then runs 0x210000 bytes past the end of the 16 MiB NOR at 0x31000000: what the bus gives there on the glasses
   is **UNKNOWN**, and a fault there would cost a trial. **Decision (review, 2026-12-10): we do not read past the
   end of NOR.** Rung 3 copies [0x30e10000, 0x31000000), clears the remaining 0x210000 bytes of the window, and
-  compares a runtime NOR CRC of the copied part with the uncached PSRAM CRC. The file's 1,461,920 bytes lie wholly
+  compares a runtime NOR CRC of the copied part with the uncached PSRAM CRC after write-through stores and a DSB. The file's 1,461,920 bytes lie wholly
   inside the copied part; what follows in the window is the DSP's own data and heap. If the DSP does not start in
   the first trial, what the stock has in that part of the window (firmware 111's RAM reads) is the first thing to
   compare.
@@ -233,9 +234,10 @@ text bytes. Rungs record elapsed time including earlier logging. `tests/glasses/
   zero. D1 checks the published bus pointers against the DSP memory windows. The model uses the peer bus
   view at 0x20a80000–0x20afffff. Exact DSP heap and bus aliases on silicon are **UNKNOWN**.
 - **Power.** The DSP RAM assignment is banks 32–39. The stock shared-SRAM mask at 0x20107380 starts
-  at zero, and its direct references are the DSP enable and disable functions. D1 uses the fixed banks.
-  D1 holds the AP out of deep sleep and acknowledges the DSP sleep IRQ. A full sleep/wake exchange,
-  DSP-side watchdog programming and a second start are **UNKNOWN**. The ladder runs once.
+  at zero. IRQ 78 in both releases ACKs, selects the retained banks and arms IRQ 7. IRQ 7 clears the clock
+  controls and grants wake (`0x104c14` / `0x104d1c`, `0x104acc` / `0x104bd4`). D1-S implements this path for modes
+  0 and 1 and keeps the AP out of deep sleep. The cause and timing of the 208 stall and DSP-side watchdog
+  programming remain **UNKNOWN**.
 - **ICS and SMF.** The full packaged script is checked by CRC at 0x30fd0000. ICS publishes the stock
   nominal length 0x5000. AP ready means the D1 publication is complete. D1 waits for CPU 4. The first media
   message, its arrival time, and dependencies on other cores' ready bits are **UNKNOWN**. D1 logs up to
@@ -280,7 +282,7 @@ from independent work directories are identical at 2,662,560 bytes, about 111 s 
 | 12 | Receive and serve `0x0f3` for internal codec capture | 1 s for the request, and the codec driver's bounded setup |
 | 13 | Authorize through GET / SET / GET, selector 1, and check status | 1 s per GET and one nonblocking SET send |
 | 14 | Add `0x12 arec2` on HiFi4 and open the AP FIFO sink by name | 1 s each for the pool and recorder responses, with both requests in flight |
-| 15 | Read the first 240-byte mono 60 ms Opus packet and log its first 32 bytes | 500 ms |
+| 15 | Read the first 240-byte mono 60 ms Opus packet; log its length and format byte (no coded sound) and the time it took | 3 s from D2-C (was 500 ms) |
 | 16 | Measure rate, bytes, sequence gaps, timestamp gaps and FIFO high-water mark | 3 s, with a 500 ms inter-packet limit |
 | 17 | Remove the DSP sink, free the AP's FIFO reference, remove the source and observe codec stop | 1 s each for two RemoveResponses and the codec stop |
 | 18–19 | Repeat the start, authorization and recorder setup, then measure again | Same start bounds, 1 s measurement |
@@ -315,7 +317,7 @@ field. The speech detector is a later stage.
   explicit `0x3d000` map from the graph. The new reader uses `0x0ff` event headers for diagnostics
   and uses replies and frame arrival for progress. Add/Remove reply body echo is **LIKELY** and D2
   only needs the matched head. Requests with a documented failure-response envelope get a failed
-  reply. An unsupported request without a known reply ends capture.
+  reply. From D2-C an unsupported message is logged and dropped, as the stock drops it (image 211 ended on one).
 - **Licence.** Part 2's stock AP transmit evidence settles Part 1's **LIKELY** bracketed path in
   favor of `algo/params` plus NUL. D2 uses the selected factory Classic record, prefers a valid
   primary, and reads the 128 licence bytes at 0x30ff2145. It zeroes the two reserved answer spans,
@@ -323,7 +325,8 @@ field. The speech detector is a later stage.
   shifted right four. The wire deadline adds 1,000 to that value, while the local wait uses
   monotonic milliseconds. The DSP's actual accepted statuses and reserved-byte interpretation
   are **UNKNOWN**. D2 treats status zero as accepted, consistent with the 1.0.7.22 AP's
-  nonzero error branch. Timeouts and missing or refused status end the capture.
+  nonzero error branch. From D2-C none of these ends the capture: part 16 read that the stock's recorder discards
+  the results of both licence wrappers in both versions.
 - **FIFO.** The linked AP pool and up-mode byte use uncached aliases. `arec2` is allocated by name
   on HiFi4, and D2 validates the returned address before using it. The peer heap choice and lifetime
   on silicon are **UNKNOWN**. It accepts D1's known peer RAM windows, including the uncached view
@@ -368,8 +371,9 @@ on the glasses.
 
 `--dsp` runs D1, D2 and D3 before handing microphone requests to the service.
 A `--dsp` build must name `--lens-revision` (review, 2026-12-10: the switch does not change what the app is
-told by itself): 107 if the app is to ask for two channels, 105 for one. The DSP starts on an open, and every new graph runs the stock
-Get/Set/Get licence exchange. After Remove of the sink and source and the codec
+told by itself): 107 if the app is to ask for two channels, 105 for one. Starting source `0x1c` or `0x1d` uses the stock Get/Set/Get licence exchange with stricter validation and failure
+handling and a different sequence of Add and codec waits. The 4.12 caller ignores the results
+(`0x108ac1d8–e2`), and 7.22 dispatches by stream or mode (`0x1095dab8`, `0x10555e78` / `0x10555ee4`). After Remove of the sink and source and the codec
 stop, the service holds HiFi4 up for 5 s by default. `--dsp-hold 0` stops after
 graph removal and `--dsp-hold -1` holds until reset, a fault, or an explicit trial
 stop. The microphone report (business 0xf3, kind 2) also accepts
@@ -422,15 +426,18 @@ PCM layout on silicon remain **LIKELY** from the factory path.
   do. Neither prefix word is interpreted. Type 59 carries the same 240 Opus
   bytes in field 4, the existing sequence in field 5, and stereo and pickup
   in field 6. A request for 40 or 60 ms receives the existing OPTIONS answer
-  with rate 0 (20 ms) when DSP stereo opens. `MicWire.swift` expects bare
+  with rate 0 (20 ms) when DSP stereo opens (trial builds from image 217 give the
+  rate asked). `MicWire.swift` expects bare
   Opus and `OpusCodec.swift` obtains duration from its TOC. Mono uses the
   240-byte headerless 60 ms stock format. DSP frames carry no VPU/VAD claim.
 
-**Faults and levels.** The first DSP fault stays in the microphone status
-with its phase and errno until the next firmware boot. A streaming watchdog,
+**Faults and levels.** The first latched DSP fault stays in the microphone status
+with its phase and errno until the next firmware boot. IRQ 12 latches the error for the worker. A streaming watchdog,
 link or codec error, invalid FIFO data, or a 500 ms frame stall skips the
 SMF Remove waits, calls `dsp_stop()` and releases the codec before opening
-Alone. A licence refusal at graph start takes the same path. For the phone,
+Alone after a verified hardware stop. A stop failure can abort before reset or PSC cleanup and leaves the
+codec blocked. A licence refusal at graph start took the same path until D2-C; it is now logged and the DSP path stays. A verified mode-4 stop permits another DSP
+start on the next demand. For the phone,
 the open, channel count, pickup, frame rate and type-59 sequence carry across
 the handoff. Status exposes the last licence result, descriptor count, bytes,
 sequence gaps and timestamp gaps. Stereo PCM accumulates squared signed samples
@@ -452,7 +459,7 @@ packets in the two Opus windows and 54 PCM descriptors in the 2 s window, with
 zero gaps. Its synthetic PCM levels were 1,000,000 and 4,000,000. It delivered
 four Alone stereo frames within 92 ms of a watchdog or link fault and within
 587 ms of a modeled stall, using the same phone open. A refused licence routed
-the opening request to Alone. The app's own Swift parser accepted all 13
+the opening request to Alone (until D2-C: the phone stream now stays on the DSP path with the status in the report). The app's own Swift parser accepted all 13
 frames across the live mode change and fallback. Local libopus decoded all 13
 to 320 samples per channel. This Mac's AudioToolbox returned `fmt?` when
 opening Opus, including in the pre-existing audio suite.
@@ -748,10 +755,11 @@ Send a report without `d3` to read progress.
 | `{"d3":"ladder","request":1}` | Rungs 1–10 below. At rung 10, observing no message succeeds. The DSP stays up with the AP sleep hold. A failed rung leaves the hardware for a separate stop. |
 | `{"d3":"stop","request":2}` | Up to six paced parts. A verified stop allows another ladder if IPC also shut down cleanly. Rung 3 reuses the retained image when its CRC and zero tail match. |
 | `{"d3":"capture","request":3,"seconds":4}` | Optional D2 mono capture (stream 0x1d, mode 4), with 1–20 seconds across two starts. The second measures one second, or both measure half a second when `seconds=1`. The worker removes and quiesces the streams and keeps the DSP up. If removal fails, stop the DSP before another capture. An existing Alone capture takes precedence. A new voice open interrupts measurement at the next SMF poll and waits for bounded codec teardown. |
+| `{"d3":"serve","request":6,"seconds":120}` | From image 215: the capture graph is held for 1–120 seconds and its packets go to the phone's microphone stream; see “Image 215”. Only under the level hold. Optional `"ch":1|2` and, with two channels, `"pickup":"ahead"|"around"`. |
 | `{"d3":"banks24","request":4}` | Apply firmware 207's four APC1 bank changes and sample the radio for ten seconds. Use this as the final step of the trial. The link may end by design. |
 | `{"d3":"wfi","request":5,"seconds":15}` | Allow the AP idle loop to use WFI while sampling for 1–60 seconds. The default is 15. Accepted whenever the HiFi4 has been released and not stopped, also after a ladder that failed past the release (the HiFi4 is what the step watches). The link may end by design. |
 
-`trial.state` is `waiting`, `ladder`, `up`, `capture`, `stop`, `down`, `banks24`, or `wfi`. The report includes the last
+`trial.state` is `waiting`, `ladder`, `up`, `capture`, `serve`, `stop`, `down`, `banks24`, or `wfi`. The report includes the last
 begun `trial.rung` and `trial.part` (zero before the first), the latest `trial.request` and its
 `trial.error`, plus boot-wide `trial.unsent` and `trial.sleeps` counts. `mic.dsp.stage` follows the
 state. `trial.stop_fault` gives the latched hardware shutdown reason. An unverified stop blocks
@@ -768,7 +776,7 @@ command time. Each line has up to 224 characters and occupies one REPORT frame. 
 the board log. A down link or a full 32-line queue adds to
 `trial.unsent` while the DSP worker continues.
 
-The worker emits `words a`, `words b`, and `words c` before the ladder and after each rung or stop result.
+The worker emits `words a`, `words b`, `words c`, and `words d` before the ladder and after each rung or stop result.
 It holds off the phase's stores for 300 ms after each begin marker and waits 2 s after the result
 and its snapshot before sending `beat`.
 
@@ -778,6 +786,7 @@ rung=NN result=<reason> errno=<n> ms=<n>
 words a cmu20= cmu90= cmu94= cmu9c= cmu1e0= cmu1e8= cmu194= cmu1a0= cmu1ac= irq78=
 words b cmu1b8= cmu1bc= cmu1c0= cmu284= aonc8= aon90= aon94= aon148= psca8= psc180= psc16c= psc174= slp= rsc=
 words c bt rx= tx= spur= free= flags= head= d0=
+words d tcm denied=%lu rx=%lu ret=%lu launch=%lu fifo=%lu diag=%lu
 beat
 ```
 
@@ -792,11 +801,12 @@ and leave AON `+0x100` through `+0x10c` and CMU `+0xc0` to code that takes those
 `rung=05 begin` and the full snapshot immediately after the rung 6 result bracket the HiFi4's
 DMA-routing stores. `bt_trial_words()` reads the radio's AP registers and always-on RAM in
 the worker thread with `dsp_lock` released. The worker truncates its text to fit `words c`.
+The five site counts in `words d` and their total accumulate across the boot. The worker samples them again before `ladder done`.
 
-IRQ 78 still acknowledges the DSP sleep doorbell. For the first four requests the handler saves the
-boot time, `CMU+0x1e0` and the sleep byte, and wakes the worker. The worker emits
-`sleep irq n=%u ms=%lu cmu1e0=%08lx slp=%02x`, including while waiting for the next command. The
-boot-wide count continues after the fourth. The stream ends each command with a `ladder done`,
+The handlers save the first four sleep and wake samples. The worker emits
+`sleep irq n=%u ms=%lu cmu1e0=%08lx slp=%02x act=ret|stop|none` and
+`wake irq n=%u ms=%lu cmu1e0=%08lx slp=%02x`, including while waiting for the next command.
+The wake sample captures `CMU+0x1e0` before its clears. Both counts continue across the boot. The stream ends each command with a `ladder done`,
 `stop done`, `capture done`, `banks24 done` or `wfi done` line with `result`, `errno` and `ms`. The first two also report
 `rungs=N` (up to ten) or `parts=K` (up to six), the number begun before success or failure.
 
@@ -819,21 +829,26 @@ After a rung's usual result, snapshots and `beat`, the first observed IRQ 78 tri
 already captured by the handler, then emits these two lines.
 
 ```text
-watch t=500 cmu1e0=0092f492 cmu194=00000000 cmu90=00000000 psca8=000042f0 psc168=00000000 psc16c=00000000 psc174=00000010 aon148=00000000 wdt=0001e2a4 tick=0013a5c0 p7=0 p12=0 p78=0 n78=1
+watch t=500 cmu1e0=0092f492 cmu194=00000000 cmu90=00000000 psca8=000042f0 psc168=00000000 psc16c=00000000 psc174=00000000 aon148=00000000 wdt=0001e2a4 tick=0013a5c0 p7=0 p12=0 p78=0 n78=1 n7=0
 words c bt rx=12 tx=34 spur=0 free=4 flags=01234567 head=00000000 d0=00000000/00000001/12/abcdef00
 ```
 
 Before `hold begin` one line `dsp wake masks m0= m1= m2= m3=` gives CMU `+0x154`, `+0x158`, `+0x15c`, `+0x220`: the wake sources the HiFi4 registered before its WAITI. `tick` is the free-running slow counter at AON `+0x50` (16384 Hz, the clock the HiFi4 times its wake by). `wdt` is the VALUE register of the M55's own watchdog (SP805, `0x40082004`, counts down at 16384 Hz and jumps back when fed): a value that no longer moves from line to line while the lines' times do means its clock is gated. `t` is milliseconds since the boot's first IRQ 78. `n78` is the cumulative IRQ 78 count. Both are decimal
-and read zero before the first IRQ. The eight hex words are CMU `+0x1e0`, `+0x194`, `+0x90`, PSC `+0xa8`,
+and read zero before the first IRQ. `n7` counts handled IRQ 7 entries. The eight hex words are CMU `+0x1e0`, `+0x194`, `+0x90`, PSC `+0xa8`,
 `+0x168`, `+0x16c`, `+0x174` and AON `+0x148`. `p7`, `p12` and `p78` are the NVIC pending bits for DSP wake,
 watchdog and sleep. The sampling loop reads registers and the radio's existing `words c` data as above.
-It issues no DSP stores and touches no DSP or mailbox RAM. IRQ 78 continues its existing acknowledgment and
-sampling. A ladder that ends before any IRQ 78 streams `hold skipped no sleep irq` before `ladder done`.
+It issues no DSP stores and touches no DSP or mailbox RAM. The IRQ handlers continue exchanging sleep and wake. A ladder that ends before any IRQ 78 streams `hold skipped no sleep irq` before `ladder done`.
 
 After `hold end`, the worker probes one address at a time. `probe <name> addr=<hex> begin` precedes a 300 ms
 pause, a single read and `probe <name> ok value=<hex>`. The order is `slp` at `212fffe9` (one byte), `tunnel`
-at `23c00220`, `control` at `20afffa0`, `ics` at `23c1d000`, and `dram` at the AP-bus alias `20a80000`
-(one word each). `probe slp skipped` means the bank and island check precluded reading the sleep byte.
+at `23c00220`, `control` at `20afffa0`, `dram` at the AP-bus alias `20a80000`, and last `ics` at `23c1d000`
+(one word each). The two guarded reads come before ICS so that the guard's evidence is in the stream before
+the one read that is taken as the stock takes it, without a guard, and that is unproven while the HiFi4 sleeps. `probe slp skipped` means the bank and island check precluded reading the sleep byte.
+`probe ics addr=23c1d000 begin cmu1e0=%08lx slp=%02x` includes the sleep state before the pause. After its
+`ok` line comes `probe ics state cmu1e0=%08lx slp=%02x`: the same two values sampled with interrupts masked just
+before the load, so that a load that returned says whether the HiFi4 slept at that moment (status `0x900000`
+set and request bit 7). A stream that ends at the ICS begin line means the load did not return.
+A refused TCM access emits `probe control asleep` or `probe dram asleep` after the same pause.
 `probes end` precedes the next rung. The hold and probes stay consumed across `stop` and `ladder2`.
 
 `wfi begin seconds=N` precedes `no-wfi off`, then two samples per second in the same format as the hold.
@@ -847,6 +862,903 @@ only affects idle once the main line uses the getter.
 | After a probe's `begin` and before its `ok` | The named memory access is suspect. `ics` reads the same initial word used by rung 9's `smf_ready()`. |
 | During `wfi` after `no-wfi off` | The idle WFI hypothesis, on an image whose idle loop uses the getter. |
 | Nowhere | The failure from 208 did not recur in the observed windows. The last successful lines show which checks ran. |
+
+1. Image 209 logged sleep request `0x81` at 78,907 ms and completed the 15 s hold.
+2. It read the AP request byte and tunnel slot, then streamed `probe control addr=20afffa0 begin` at 96,625 ms.
+3. The word load never reported completion. The AP had survived the elapsed-time window with bare WFI disabled.
+4. HiFi4 bank power loss and a gated TCM slave port both fit the evidence.
+5. The run stopped before reading ICS. The failing instruction in image 208 remains unverified.
+
+### Image 210: the exchange and the access rule on the glasses
+
+Image 210 (source `7b6d9f6`, D1-S + D1-A) ran on the owner's glasses on 2026-12-11. No freeze, no long press; firmware
+110 came back by itself.
+
+1. The ladder completed: `ladder done result=ok errno=0 ms=46967 rungs=10`. Four sleep requests and four wakes were
+   served (`cmu1e0=0092f492 slp=81 act=ret`); the 15 s hold lived, with 79 and 78 interrupts by its end.
+2. Probes while the HiFi4 slept: `slp ok value=81`, `tunnel ok value=00000003`, `control asleep`, `dram asleep`,
+   `ics ok value=be5be5be` with `probe ics state cmu1e0=0092f492 slp=81`. ICS is readable while the HiFi4 sleeps. This
+   settles the open point of D1-A: ICS needs no guard.
+3. `words d tcm denied=3 rx=0 ret=0 launch=0 fifo=0 diag=3`: the guard refused three diagnostic reads and nothing
+   inside a stock window.
+4. The stop passed parts 1–5 and failed part 6: `D3 stop reason=stop-readback errno=-5`. `CMU+0x1e0` read `0092f492`
+   before the stop, `0002f492` after the reset and `0092f492` with the island off. Every other term of the readback was
+   met. The cause is the term described under “Stop from retained sleep”: a check of ours that the stock does not have,
+   resting on modelled hardware behaviour. This is a new fault, not the one of 207–209.
+5. Knock-on, no freeze: the second ladder and second stop were refused, the phone-style open read `Error`, and `wfi`
+   ran with the DSP in reset. An M55 WFI while the HiFi4 is in retained sleep has not been exercised.
+6. At stop part 1 the RAM log holds OpenAMP's `freeing non-empty virtqueue` twice. That is its notice for a live link
+   closed with buffers lent to the peer; the stock closes its IPC first in the same way.
+
+Not yet run on the glasses after 210: a verified stop from sleep, a second start in the same boot (deviation 5), the
+capture command (microphones through the running DSP), an M55 WFI during retained sleep.
+
+### Image 211: stop, second start and WFI on the glasses; the first capture through the real HiFi4
+
+Image 211 (source `289a1ba`, D1-B) ran on the owner's glasses on 2026-12-11. No freeze; firmware 110 came back by
+itself. The stream is in the main line's `tests/glasses/runs/tenth-211/ladder-lines.txt`.
+
+1. First ladder ok (46,979 ms). `stop done result=ok parts=6`, with `cmu1e0=0092f492` before and after: the stop
+   found the HiFi4 asleep and verified.
+2. Second ladder: `cmu1e0=0092f492` after rung 3, `0000f000` after rung 4. The clear of deviation 5 ran and the HiFi4
+   came up a second time in the same boot (rungs 5–10 ok, 33,168 ms).
+3. `wfi done result=ok` with the HiFi4 up: 46 sleep and wake rounds were served while the M55 sat in WFI.
+4. Second stop ok. The phone-style open after two verified stops delivered 106 messages in 6 s on the Alone path.
+5. `words d tcm denied=4 … rx=0 ret=0 launch=0 fifo=0 diag=4`: no refusal inside a stock window.
+6. The capture ended at rung 13 without a frame:
+
+   ```
+   D2 codec id=0 rate=16000 bits=16 ch=5 map=3d000 result=0
+   D2 rung=11 result=ok   D2 rung=12 result=ok
+   D2 unsupported smf=095 id=1d action=01 flags=20 len=212
+   D2 licence get=64 set=176 crc=… status_bytes=0 status=ffffffff
+   D2 rung=13 result=unsupported errno=-138
+   ```
+
+   The source Add, the codec request and the challenge Get are real. `0x095` is the HiFi4's answer to our licence
+   Set. `receive_media` had no case for it and made every unknown message fatal; the status Get was never sent. The
+   host model had never sent that answer: it was built from an archive of a run without a real DSP.
+
+### D2-C: the capture exchange as the stock speaks it (image 212)
+
+`stock-audio-study/part16-capture-exchange.md` reads the whole exchange in both stock versions (addresses below are
+1.0.4.12 / 1.0.7.22) and audits every check of ours that can end a capture. What changed:
+
+| Point | Stock | Ours from D2-C |
+|---|---|---|
+| Answer to a Set `0x095` | The server always answers (`StreamServer::Process` `0x1056d7f4 / 0x104987c4` → `MsgClientBase::Response` `0x1056163c / 0x1048c60c`; DSP `+0x53704`, `+0x536dc–e7`). The client takes it and does nothing: `StreamClient::Process` `0x1056e604 / 0x104995d4`, table entry x5 = return 1. | Taken, first four logged as `D2 set reply id= selector= flags= len=`. |
+| `0x031`, `0x033`, `0x023` | Taken without action (`0x1056e67c / 0x1049964c`; pool client `0x10565ede / 0x10490eae` → `DefaultProcess` `0x10561344 / 0x1048c314`). The HiFi4's normal Free sends no answer (DSP `+0x24bf0`). | Taken. |
+| Unknown message | Dropped: `MsgService::ProcessAsync` `0x1057069c / 0x1049b66c` gets −1 from every service, `Process` `0x10570744 / 0x1049b714` queues it, `ProcessSync` `0x1057064c / 0x1049b61c` ends in `DefaultProcess`. | First eight logged (`D2 unsupported …`, line unchanged), then dropped. Nothing ends. |
+| Licence exchange | Challenge Get, Set, status Get; the status Get always runs; the recorder discards both results (`smf_elevoc_hs_auth2hifi` `0x10550ac8 / 0x1047ba94`, `smf_elevoc_get_auth_state` `0x10550b9c / 0x1047bb68`, callers `0x108ac1d8–e2`, `0x1095bc68`, `0x1095db1a–2a`, `0x1095d972–a2`). 1.0.7.22 also records local event `0x1812` on a nonzero status (`0x10515b38`), nothing on the wire. | The same three operations; neither a missing answer nor a nonzero status ends the start. `D2 licence went on auth= state= status=` when anything was off. Only a dead link or a cancelled trial ends it. |
+| Refused Get | The request comes back, 60 bytes, bit 5 clear, the path still at +48. | Read as a refusal before the layout checks; nothing copied. |
+| Pool Free | 24 bytes with a zero name (`ShmFifo::Close` `0x10562dfc / 0x1048ddcc` → `0x1056608c / 0x1049105c`). | Zero name (ours had sent `arec2`). |
+| FIFO header | A block whose magic differs is initialised (`0x10561fac / 0x1048cf7c`). | The same (ours had initialised only a zero word). A header that still does not fit logs `D2 fifo header magic= total= slots= capacity= data= descriptors=`. |
+| A refused frame | The stock reader has none of these checks; they keep our AP inside the block. | The first refusal of a capture logs its descriptor: `D2 frame refused why=size|order|place|map|opus bytes= id= direct= start= offset= previous=`; an occupancy overrun logs `D2 fifo overrun read= write=`. No coded sound in any line: `D2 first frame … hex=` shows the format bytes only. |
+| First frame | No fatal limit (media wait `0x10561ea4 / 0x1048ce74`, reader `0x10562e1c / 0x1048ddec`). | 3 s (was 500 ms), `D2 first frame after ms=`. Deviation 8. |
+| Trial measure | — | A failed verdict (gaps or rate) fails its rung and the capture goes on through the stop and the second start. |
+| A message our checks refuse | The stock trusts lengths and echoes (part 16 §5). | Still refused where the check decides an address or a copy. Each refusal now leaves a line with the header fields only: `D2 refused smf= id= action= flags= len= errno=` (a queued message), `D2 invalid smf= length= size= errno=` (a length that ends the link). The name echoed in a pool answer decides nothing: a different one is logged (`D2 pool reply name differs`) and taken. |
+
+Still unknown until a capture has run on the glasses: the pool's address (outside our windows it is refused at rung 14,
+`D3 fifo addr= kind=` says where it is), the real descriptor and frame layout, the status value and what the algorithm
+does after a refusal.
+
+### Image 212 on the glasses: the first frames from the HiFi4, at half pace
+
+Image 212 (source `a6e1526`, real glasses, 2026-12-11; the main line's `docs/TRIAL-212-RESULT.md`) ran the whole
+exchange above. What the glasses showed:
+
+| Point | On the glasses |
+|---|---|
+| Licence | Status 0 at both starts (`status_bytes=64 status=00000000`). |
+| Pool | Bus `0x1bd73680`, AP `0x3bd73680`, 9216 bytes, in PSRAM; the header as the stock initialises it. |
+| Frames | 240 bytes, TOC `0x5b` (SILK wideband, 60 ms, mono, code 3), ids consecutive, no gap. |
+| Stop, second start, final stop | All answered; no refusal line, no unknown message, no event. |
+| Pace | 35 frames in 4002 ms and 9 in 1003 ms: one 60 ms frame per 111 to 114 ms, 52 to 54 % of real time. The reader never fell behind (`fifo_high=1`). The measure verdict failed for the rate, as designed. |
+
+The cause, as far as reading goes (`stock-audio-study/part17-capture-pace.md`, `part18-recorder-operating-point.md`):
+the stock's buffer recorder asks for system level `0x13` before its source Add and gives it back after the stop
+(`hal_sysfreq_req(0x1d, 0x13)` at `0x108ab59a–9e / 0x1095b3f4–f8`, release `0x108ab9e6–ea / 0x1095b866–6a`, rollback
+`0x108ab5ea–ee / 0x1095b45a–5e`). The HiFi4 decodes the same selector `CMU+0x60` (its getter, DSP `+0xe5bd4`), and so
+does the second M55. Our AP never left the level BOOT2 hands over (`0x0b`), so the HiFi4 ran the maker's algorithm and
+the encoder on the doubled crystal. Graded LIKELY: the HiFi4's real cycles per second at either level are not
+measured. Ruled out by the code and the counters of 212: a wait of the producer on our reader per frame, a sleep
+round per packet (IRQ 78 rose by 20 in 12.8 s around the capture), a command missing after the sink Add. Still
+possible beside it when this was written: the codec feeding the HiFi4's DMA short (the stock's
+`pmu_rs_adc_freq_config` `0x10fdfc / 0x10ff64` at codec start is not in ours). Image 213 and part 19 took that away:
+the HiFi4's own descriptor stamps are 105 ms apart (the slow side is its computing, not our reader or the feed), and
+that PMU call sets its vote bit `0x80` only for a resampler rate of at least 96,000,000 (`0x10ff76`, threshold
+`0x05b8d800`); for this capture it clears the bit and re-applies a rail that PSRAM's vote already holds.
+
+This item was in the deviation table below as "Capture performance vote" with the consequence "less AP timing
+margin". That consequence was wrong: another core runs on what the row called an AP matter. Part 18 §6 re-grades
+every deviation row whose stated consequence is margin, performance, timing or policy by asking which other core or
+peripheral shares the thing left out.
+
+### D2-D: the recorder's operating point, and what a capture logs (image 213)
+
+One theme: the capture runs at the stock's operating point. The frequency service itself (`bsp/sysfreq.c`: votes,
+the digital rail, the shared SYSPLL user mask, the mux switch from ITCM) is the main line's; this branch calls it.
+
+| Point | Stock | Ours from D2-D |
+|---|---|---|
+| Request | `hal_sysfreq_req(0x1d, 0x13)` after the recorder stream is found free and before the input configuration (`0x108ab59a–9e / 0x1095b3f4–f8`). The governor returns 0 whatever happened. | `sysfreq_request(SYSFREQ_USER_RECORDER, SYSFREQ_LEVEL_RECORDER)` first in `source_start`, before the mode Set and the source Add, from thread context outside every lock and guard. `D2 sysfreq request result= level= cmu60=`. A refusal ends the start at rung 11 (deviation 15). |
+| Release | After the stop has sent its Removes (`0x108ab9e6–ea / 0x1095b866–6a`); rollback of a failed start (`0x108ab5ea–ee / 0x1095b45a–5e`). | After the Removes are answered and the codec has stopped; after a failed start or stop, when the DSP is released (`audio_dsp_release`). `D2 sysfreq release level= cmu60=` (deviation 16). |
+| Second start in one command | Each start asks, each stop releases. | The same. |
+
+What a capture logs from 213 on, all new lines (the earlier ones are unchanged byte for byte):
+
+- `D2 first descriptor bytes= id= stamp= direct= start= offset= previous=` once per start (`D3` on the PCM paths).
+- `D2 first frame … hex=` now shows the whole format head of a code-3 Opus packet: TOC, the count byte with its VBR
+  and padding flags, and up to four padding length bytes (RFC 6716 §3.2.5). 212 showed the TOC only, which hid the
+  count byte. The coded sound stays zero.
+- `D2 clock t= cmu60= cmu70= cmua8= cmue4= level=` at the start of every measure window and once a second in it.
+- `D2 pace n= ap_ms=min/mean/max stamp=min/mean/max slow=` after each `frames` line: the interval between frames by
+  our clock and by the HiFi4's stamps, and how many of ours exceeded 90 ms.
+- `D2 rounds irq78= irq7=`: the HiFi4's sleep requests and wakes inside the window.
+
+Trial only: the capture command takes `"sysfreq":0`, which skips the request and the release for that command
+(`D2 sysfreq request skipped`); any other value is refused. The main line's trial runs `capture0` (the field) and
+then `capture` (no field) in one flash, so the two paces are measured minutes apart on the same glasses, and the
+first is in the stream before the clock is ever switched.
+
+On the Mac: the host model implements the four functions (level `0x0b` without a vote), checks that the request
+precedes the source Add and that the release follows the last Remove answer and the codec stop, and runs
+`sysfreq-refused`, `sysfreq-skip`, `slow-pace` (frames every 112 ms: the verdict fails as on the glasses and the pace
+line shows it), `pace-rounds` and `empty-window`; seven mutations are rejected for their own reasons. Nothing of this
+has run on the glasses.
+
+From image 214 the level itself is no longer raised by this request: it is held from before the HiFi4's start
+(section "Image 214"), and the recorder's request stays as what it is on the stock, a tie.
+
+### Image 213 on the glasses: the clock service read-only, R8's live rail, the stock's live votes
+
+Run on the owner's glasses 2026-12-12 14:46–14:50 China, image `KRIS-NUTTX/213` from `5138590`; the main line's
+write-up is `docs/TRIAL-213-RESULT.md`, the stream `firmware-rewrite/tests/glasses/runs/twelfth-213/ladder-lines.txt`.
+The image was read-only on purpose (`SYSFREQ_PROFILE_KNOWN 0`): the request reads, logs and refuses.
+
+| What | Line on the glasses | Reading |
+|---|---|---|
+| Start | `D2 sysfreq init cmu60=0081e702 floor=11 psram=1 norpll=1 profile=0`, `D2 sysfreq clock khz=48015 level=11` | BOOT2's level `0x0b` is the doubled crystal, measured. |
+| `capture0` (no request) | `D2 frames ms=4000 frames=35 fps=8.7`, `D2 pace n=35 ap_ms=101/111/126 stamp=60/105/323 slow=35`, `D2 rounds irq78=0 irq7=0`; `D2 clock … cmu60=0001e702 cmu70=00649000 cmua8=00002000 cmue4=00000022 level=11` each second | The pace of 212 again. The stamps are media position, not a HiFi4 clock (corrected 2026-12-12, section "Image 214"): 29 steps of 60 ms and 6 of 322.5 ms, the six that `ts_gaps=6` counts, each one the HiFi4's source dropping half of its input ring. The microphones ran at real time and the HiFi4 processed 2.1 s of 3.7 s. No sleep round was counted inside the two measure windows. |
+| First packet | `D2 first frame len=240 hex=5b41b5…` | TOC `0x5b`, code 3, one frame, padding flag, 181 bytes of padding. |
+| `capture` (request) | `D2 sysfreq refused why=profile known=0 read=1 pmu=18f0/0650 mode=43/43 live=a299/4c84/4084/5a8e/198e trim=0000/2ca1/24e0/0284/4000`, `… aon4c=00e21daf aon184=0000ffff cmu60=0001e702 cmu70=00649000 cmua8=00002000 cmue4=00000022`, `D2 sysfreq request result=-5 level=11`, rung 11 `readback -5` | Refused as designed; no PMU, PLL or mux store. |
+
+**R8's rail against the stock's.** `live=` is PMU `0x0d, 0x46, 0x74, 0x115, 0x72`. The stock's target comes from its
+vote word, read live on firmware 111 (stock 1.0.4.12 AP) as `0x01000810` in four snapshots (temples folded; open and
+idle; 2 s into a voice stream; 4 s after it): bit `0x800` is PSRAM's standing vote (`pmu_psram_freq_config` `0x10194854`, 200 MHz at `psram_init`), which
+selects the fourth mask `0x002c0fc4` of `pmu_dig_get_target_volt` (`0x1137ac / 0x113a30`; masks in order `0x00010000`,
+`0x00108020`, `0x00420000`, `0x002c0fc4`, `0x00805013`), for a type-6 PMU buck `0x75` and VCORE_L `0x89`
+(`0x113a50–58 / 0x113cd4–dc`). The trims that enter are read live too: `pmu_dcdc_dig_set_volt` `0x10c754` adds the
+bytes at `0x20106d5f` (active) and `0x20106d5a` (sleep), both 0 (the active byte is a copy of the sleep byte:
+`pmu_open` `0x101933ee`, both versions); module 10 adds 5; the efficiency byte is 0.
+
+| PMU field | Stock at its row 4 (calculated) | R8 on the glasses (213) |
+|---|---|---|
+| `0x0d[11:0]` | `0x299` | `0x299` |
+| `0x115` | `0x5a8e` | `0x5a8e` |
+| `0x72[13:0]` | `0x198e` (low byte under a mask of `0xff`, `0x10193022–50`) | `0x198e` |
+| `0x46` | `0x4c75` | `0x4c84` |
+| `0x74[7:0]` | `0x75` | `0x84` |
+| mode, `0x4a` and `0x15` | mask `0x43` set | `0x43` set |
+
+The buck's `0x84` is BOOT2's. BOOT2 (`nor-ota.bin` of the glasses' NOR backup, "Strix OS 1.0.7" build 22) has its
+own copy of the target function at file offset `0x153a4` with the same masks and type-6 rows, and a last step the AP
+does not have: on type 6 a buck value of `0x83` or less becomes `0x84` (`0x1566c`, `0x155c8–ca`, `0x155f4`). The AP's
+last step for type 6 only forces the LDO to `0x19` (`0x1139d4 / 0x113c58`), so the stock's AP lowers the buck to
+`0x75` when it applies its own target. R8 has no store to PMU `0x46` or `0x74` and keeps BOOT2's. By the order of the
+table's own rows (`0x5a` with no vote, `0x6e`, `0x75`, `0x83`, `0x91` for the highest demand) `0x84` is the higher
+setting. So the rail R8 runs on is the stock's on three fields and above it on the buck, and the stock's request
+for `0x13` selects no other row on these glasses: PSRAM holds row 4 at every level (a changed vote word can still
+make the stock rewrite module 6's fields with the values they hold; no store was traced). The main line ran the
+stock's own step (`pmu_dig_set_volt` `0x10f01c`) on BOOT2's words in Unicorn: it writes `0x46 = 0x4c75` and
+`0x74 = 0x4075`, the calculated target. Not measured: the stock's PMU words themselves (they are behind the analog
+interface; rayneo-fe adds a read-only PMU read to its next CFW build).
+
+**The stock's live votes** (firmware 111, temples open, lens lit; idle / 2 s into a voice stream / 4 s after it):
+recorder user `0x1d` = `00 / 13 / 00`; users `0x34` and `0x39` `0x13` only during the stream; `0x0f, 0x14, 0x1a, 0x2a`
+at `0x13` and `0x17` at `0x0f` throughout. `CMU+0x60 = 0x0011fb02`, `+0x70 = 0x00641000`, `+0xa8 = 0x00002000`,
+`+0xe4 = 0x22`, `AON+0x4c = 0x00e21daf`, `AON+0x184 = 0x0000ffff` in all three. The system bits of `+0x60` read
+`0x1b00` there and will read `0x1f00` after our raise from `0x700`: `hal_cmu_sys_set_freq` `0x104120 / 0x104228`
+stores `+0x60 = 0x20, 0x1000, 0x1b00` and `+0x64 = 0x02000020` for `0x10–0x13` and never touches bit 10. Which
+earlier store cleared it on the stock is not established (Part 20 names the low-power entry as one candidate). `+0x70[17:15]` is the GPU clock field
+(`hal_cmu_gpu_set_mhz` `0x1053c4`): 0 on the stock, BOOT2's 1 under R8; not on this path.
+
+**What 214 does with it** (the main line's module, `fd27081`, `4260617`, `18def43`): the profile is BOOT2's rail
+exactly as read above, `0x72` with its whole field; with it the raise is the SYSPLL system user and the mux, and the
+module has no PMU store at all; the NAND clock field of `CMU+0x60` is compared before and after the same transition,
+not with the start-up copy (`df19f18`), because `storage.c` clears it when the update receiver starts, after the
+audio start; the clock line carries `fast=`, the 6 MHz counter over the same 32 slow ticks (11,719 expected at both
+levels), because every delay of ours and the NuttX tick count rest on that counter keeping its rate. When the raise
+happens is this branch's part: the next section.
+
+### Image 214: the level is raised before the HiFi4 starts and held until it has stopped
+
+**The second look.** At the owner's request the half-pace problem and the plan for 214 were read a second time,
+independently, by codex gpt-6.3-astra (`stock-audio-study/part20-second-look-capture-pace.md`; the note at its top
+lists what was re-checked in the bytes afterwards and what was not). Three results carry this section.
+
+1. *What 213 measured.* The descriptor stamp is the media time of the frame (the time of the source's last DMA
+   position minus what is queued ahead of the reader), not a reading of the HiFi4's clock. The source `mic1` is
+   2400 bytes x 35 blocks at 160,000 bytes a second in both stream tables: a ring of 525 ms. When the reader has
+   fallen a ring behind, the source logs `data lost(%u), %s` and seeks forward by half the ring (HiFi4 image
+   `+0xbe71` loads the ring size, `+0xbe73` halves it, string at `+0xfb394`): 262.5 ms of sound are dropped and the
+   next stamp is 322.5 ms after the last. 213's numbers are exactly that: 29 x 60 + 6 x 322.5 = 3675 (mean 105,
+   `ts_gaps=6`) in the first window, 7 x 60 + 322.5 = 742.5 (mean 92, `ts_gaps=1`) in the second. So the input side
+   ran at real time and the HiFi4 could not process it at level `0x0b`.
+2. *The stock's recorder request is a tie.* `hal_sysfreq_req` compares the request with the level in force and on
+   equality stores the vote and the owner and returns (`0x1147bc / 0x114a40` to `0x11481c / 0x114aa0`: statistics,
+   unlock, return 0; no PMU or mux call). On the live stock users `0x0f`, `0x14`, `0x1a` and `0x2a` stand at `0x13`
+   in every sample. The HiFi4 on the stock therefore runs at `0x13` from its first instruction and never sees the
+   selector move at a recording. A raise under a running HiFi4, which D2-D asked for and 213 refused, is a
+   transition the stock does not make. From the reading only: the HiFi4 measures its own frequency once at start
+   (`calc_cpu_freq`, `+0x13dc20`) and keeps it.
+3. *No message about the clock passes between the cores.* The AP's `rpmsg-sysfreq-ept` server (`0x10473cfe`,
+   `sysfreq_cb` `0x10473db0`) has no client in the HiFi4 image; on the glasses the HiFi4 announced only
+   `smf_m55c0_hifi4`; the AP's stream table has `"sysfreq": 0` in both versions.
+
+**What the image does** (D2-E, `bsp/dsp.c`, `bsp/audio_dsp.c`):
+
+| Point | Ours in 214 | Line |
+|---|---|---|
+| Before a start | `sysfreq_request(SYSFREQ_USER_DSP, 0x13)` as the first action of every start (boot ladder, on-demand start, trial ladder): before `begin()`, the image copy and anything of the HiFi4. In trial builds 300 ms pass between the request line and the request, so the line is out over the link before the switch. | `D2 sysfreq hold request user=62 level=19`, the module's `D2 sysfreq mux …` and `D2 sysfreq clock khz= fast= level=19`, `D2 sysfreq hold result=0 level=19 cmu60=` |
+| The image at the high level | The copy or the reuse check of the 2 MB image and its CRC through the uncached alias run after the raise. A PSRAM that misreads at `0x13` ends the start with the HiFi4 still in reset. | `D1 copy …`, `D3 image=…` as before |
+| A refused hold | The start ends before rung 1 (boot ladder: `D1 rung=00`; trial: `ladder done … rungs=0`; service: Alone). `begin()` has not run. | `D2 sysfreq refused why=…`, `D2 sysfreq hold result=-5 level=11 cmu60=` |
+| The recorder's request | Made only under the hold, where it is a tie as on the stock; without the hold it is skipped. | `D2 sysfreq request result=0 level=19 cmu60=` or `D2 sysfreq request skipped` |
+| After a stop | Released only when stop part 6 has read back good; the module lowers to `0x0b` when it was the last vote. | `D2 sysfreq hold release result=0 level=11 cmu60=` |
+| A stop that faults, a lowering that fails | The hold stays (the HiFi4 may still run; the level is never lowered under it). A ladder that fails before the power-up releases at once; one that fails after it keeps the hold for the stop that follows. | `D2 sysfreq hold kept fault=…`, `D2 sysfreq hold release result=-5 …` |
+| Every interval of a measure window | The interval of each frame by our clock and by its stamp, 16 a line, up to 64 (times only, no sound). The skips can be counted and the input rate computed without reading the HiFi4's DMA registers, which the second look asked for and which the M55 will not read. | `D2 steps ap=101,112,…`, `D2 steps stamp=60,60,323,…`, `D2 steps more=` |
+
+**The trial** (the main line's `trial.py`): `ladder` and `capture0` with `"sysfreq":0` (no hold, no request: 213's
+pace again, the low arm, in the stream before any switch), `stop`, then `ladder` without the field (the raise with
+the HiFi4 in reset, then the whole start at `0x13`), `capture`, `wfi`, `stop` (the release after part 6), and the
+rest as in 213. Expected in the high arm: 66 or 67 frames in 4 s (`fps` 15 to 18), every stamp step 60, `ts_gaps=0`.
+`D2 rounds irq78` may be above 0 there: at `0x13` the HiFi4 has idle time between frames and may ask to sleep, which
+image 210's exchange serves. If the pace is right, the clock was the cause; whether the processor or the memory
+behind it was the slow part stays open (Part 20 §3).
+
+**For the first time on the glasses in 214** (all of it ran on 2026-12-12, next section)**:** the mux stores (from ITCM, interrupts masked) and both PLL user
+transitions; the read of the four SYSPLL words before the raise (`io_syspll_read`, the page path `bt.c` uses at every
+boot; with a live link it is new for R8, and it is the stock's own kind of access: the stock AP writes these
+registers, chip 2 page 3 `0x6e`, `0x6f`, `0x70` and `0x6d`, at run time at every codec and I2S stream set-up
+(1.0.7.22: `0x1019099c`, reached from `0x104db9a4` with its seven callers in `hal_codec_adc1/adc2` set-up and
+`hal_i2s_setup_stream`) through its bus function, which for chip 2 takes the `AON+0x108` lock, then MEMSC 2,
+selects the page, and restores page 0 before giving both back (`0x106e98`; 1.0.4.12 `0x106c1c`), the order ours
+follows. That the radio core takes the same lock is inferred from the lock's existence, not read in its code); the HiFi4's whole start, the link, the lens and the rest of R8 at `0x13` for about 100 s (the main line
+audited every wait that is paced by a loop count; this branch's `dsp.c`, `dsp_link.c`, `audio_dsp.c` and `smf.c`
+wait on the two counters, and `power_up`, `stop_reset` and `stop_island` are the stock's stores with no waits
+between them, which the stock runs at `0x13`); the lowering after a stop.
+
+**Not yet compared with the stock:** the PSRAM controller's and PHY's words and NOR0's timing words at `0x13`. The
+clock words that feed them equal the live stock's (`AON+0x4c`, `AON+0x184`, `CMU+0xe4`, `CMU+0xa8`), and the PSRAM
+clock does not move with the system selector. From 214 `analog.c` logs these words once at boot; rayneo-fe reads
+the same list on firmware 111 in its next build. 213's analog result `-3` was the PHY's DLL word `0x5051` reading
+`0x20` with the lock bit clear; what it reads on the running stock is not known. On the glasses BOOT2's words are the stock
+table's 200 MHz set (next section).
+
+**On the Mac:** the host model can refuse a raise and fail a lowering; `run.py` has five clock cases (the request
+precedes the first store of each of the three starts; a refusal leaves the HiFi4 untouched; no hold means no
+recorder request; one release after part 6 and none after a faulted stop; a failed lowering keeps the hold), the
+steps lines with their split, clip and `more`, and the ladder's field (0, absent, 1, a string). The Renode test
+demands the raise before every start and accepts a refusal only in its own mode (`emulator.py --clock-refused`, one
+rail word handed over wrong). The main line gave the platform what the switch needs on 2026-12-12 (`709c74d`: `CMU+0x60`
+as a set and clear pair, pages on the analog model, BOOT2's hand-over as 213 read it), and with it the image raises in
+Renode: `D2 sysfreq mux cmu60=0001e702->0001ff02 …`, `D2 sysfreq clock … level=19`, `D2 sysfreq hold result=0 level=19
+cmu60=0001ff02` before each of the two starts (boot ladder and the hook's cold start), the whole start after it, the
+recorder's request as a tie, and `level=11` again after each stop. Renode has no clock speeds: this proves the order
+and the stores, not the pace. In the linked image `mux_switch` (ITCM `0x10229c`) calls only `clock_fault` and through
+it `boot_reset_chip_itcm`, both in ITCM, and reads its constants from its own pool and its state from RAM: nothing of
+the switch is fetched from flash.
+
+### Image 214 on the glasses: real-time capture, the level was the cause
+
+Run on the owner's glasses on 2026-12-12 (flash 17:32 China, `KRIS-NUTTX/214` from `6679e7d`, battery 100 %; lines
+relayed by the main line from the trial's stream as they came). Both arms are in one flash.
+
+| | Low arm (`"sysfreq":0`, level `0x0b`) | High arm (the hold, level `0x13`) |
+|---|---|---|
+| Before the start | `D2 sysfreq hold skipped` | `D2 sysfreq hold request user=62 level=19`, `D2 sysfreq mux cmu60=0001e702->0001ff02 cmu70=00649000->00649000 aon4c=00e21daf->00e21daf`, `D2 sysfreq clock khz=196604 fast=11718 level=19`, `D2 sysfreq hold result=0 level=19 cmu60=0001ff02` |
+| The start | rungs 1 to 10 ok | rung 1 ok (613 ms), rung 2 ok (image crc `6cfdcdbf`, 3125 ms), the copy and rungs to 10 ok, all at `0x13` |
+| The recorder's request | `D2 sysfreq request skipped` | `D2 sysfreq request result=0 level=19 cmu60=0001ff02`, the tie |
+| First window | `frames=35 fps=8.7 gaps=0 ts_gaps=6`, `ap_ms=101/111/127 stamp=60/105/323`, rung 16 readback -5 | `D2 frames ms=4002 frames=66 fps=16.4 bytes=15840 gaps=0 ts_gaps=0 fifo_high=1`, `D2 pace n=66 ap_ms=56/59/61 stamp=60/60/60 slow=0`, rung 16 ok for the first time |
+| Steps lines | ap 101 to 127; stamp 60 with 322 or 323 about every fifth | ap 56 to 62; every stamp 60 over 64 values and `more=2` |
+| Second start | 9 frames in 1002 ms, stamp 60/89/322, `ts_gaps=1`, rung 19 -5 | ap 59 to 62, every stamp 60, rung 18 ok |
+| First frame after the Add | 114 ms and 109 ms | 73 ms and 66 ms |
+| `D2 rounds` | `irq78=0 irq7=0` | `irq78=0 irq7=0` |
+
+After the capture: the recorder's release reads `D2 sysfreq release level=19` (the hold keeps the level, deviation
+16); the M55's WFI at `0x13` with the HiFi4 up passes (15,118 ms, 160 sleeps); stop parts 1 to 6 ok, then
+`D2 sysfreq mux cmu60=0001ff02->0001e702 …`, `D2 sysfreq clock khz=48008 fast=11721 level=11`,
+`D2 sysfreq hold release result=0 level=11 cmu60=0001e702`. No freeze, no reset, the link stayed up through both
+switches. Licence status 0 in both arms.
+
+**What it settles.**
+
+- The level is the cause of the half pace: same flash, same image, same start, and only the level differs between
+  35 frames with six half-ring skips and 66 frames with none. The stamps and the steps lines agree with the second
+  look's account (Part 20): at `0x0b` the HiFi4 processes about 2.1 s of every 3.7 s and drops the rest in blocks of
+  262.5 ms; at `0x13` nothing is dropped.
+- The switch, on the glasses: 196.6 MHz (786.432 MHz / 4) after the mux stores from ITCM; the 6 MHz counter keeps its
+  rate (`fast=` 11722 at the floor, 11718 at `0x13`, 11721 after the lowering), so our delays and the NuttX tick did
+  not move; `io_syspll_read` with a live link returned the hand-over words; the lowering after a verified stop works.
+- PSRAM at `0x13`: the 2 MB image was copied and its CRC read back through the uncached alias at `0x13`, the HiFi4
+  ran from it, and a second start reused it. The boot lines added in this image show why: BOOT2 leaves the PSRAM
+  controller on the stock table's 200 MHz timing set (`mc50-6c = 0c/00/06/06/06/06/06/14`,
+  `mc70-8c = 320/190/0c/0c/7530/0c/9c40/00`, `mc224 = 1009030a`; PHY `5051 = 0x20`, `5052 = 0x5ab2`). The same words
+  on the running stock are still to be read by rayneo-fe; the DLL lock bit reads clear here as in 213 and the memory
+  works with it.
+- The HiFi4 did not ask to sleep in the high arm either (`irq78=0`), within the windows the measure counts.
+- Rung 3's copy checksum differs from 213's (`7d4fdb50`, `061eed82`) and that is expected at every flash: the line is
+  a CRC over NOR `0x30e10000` to `0x31000000`, which holds misc and bootinfo behind the audio file, and every flash
+  rewrites bootinfo (211 `2c4efd63`, 212 `b3ddb853`). The file's own CRC is `6cfdcdbf` in all four.
+
+**What it does not settle.** What the frames hold: the measure counts frames and times and reads no sound (D3 and
+D4 are the stages for that). The level R8 idles at and the rail (deviations 18 and 19) are as before. Whether the
+processor or the memory behind it was the slow part at `0x0b` stays open and no longer matters for the design: the
+stock never runs the HiFi4 below `0x13`.
+
+### Image 215: the HiFi4's sound served to the phone (trial step `serve`)
+
+214 showed the frames at real time and judged nothing of what they hold. D2's last check is that the sound is
+listened to. The trial build had no way for that: in it every phone open goes to Alone. The new step `serve` keeps
+the capture graph up for a window and hands its packets to the phone's ordinary microphone stream, so that the owner
+can record in the app and play it back. One channel (`0x1d`, mode 4, as the capture step) in this image; the step
+already takes two channels for the image after it.
+
+**The command.** `{"d3":"serve","seconds":N,"request":R}`, optionally `"ch":1|2` and, with two channels,
+`"pickup":"ahead"|"around"`. It is parsed as the other steps are (the first `"d3"` names the step, unknown keys are
+ignored). Refused as the capture step refuses a bad `seconds`: `seconds` absent or outside 1 to 120, `ch` not 1 or
+2, a `pickup` with one channel. Refused with `D3 serve refused why=hold` when the level hold is not in force (the
+low arm): the step runs only at `0x13`.
+
+**The window.** The start is the capture step's (rungs 11 to 15, cancellable by a waiting phone open as there).
+Then `D3 serve window open ms=…` and for N seconds every packet read from the FIFO goes into a queue of 8 packets
+(480 ms) when a phone stream is attached, and is counted as `drained` when none is. The trial's `part` shows where
+the step is: 1 window open and nobody attached, 2 a phone attached, 3 closing. The window ends by time (`why=time`),
+by a phone open the window cannot serve (`why=channels` until image 216; from 217 such an open switches the graph,
+see "Image 217"; `why=phone` when an open was waiting before the window opened) or by a fault (`why=fault`: the link, the HiFi4 stopping the codec, a bad descriptor). Then the graph is
+removed as in the capture step (rung 17, rung 20) and the step ends.
+
+**The phone's side.** An open with the window's channel count while the window is open attaches to it
+(`D3 serve attach n=… ms=…`): nothing is started and the codec is not touched, the stream thread only takes packets
+from the queue under `dsp_lock`. A close detaches (`D3 serve detach n=… packets=… ms=…`); so does a lost link,
+through the stream's reset. On a stream that is already open, a second open or a change of the channel count is
+answered by `audio_stream.c` and never reaches this code: the window goes on. A pickup change while attached is
+ignored (`D3 serve pickup ignored`, once). A first open with another channel count ends the window and is served by
+Alone after the removal (215 and 216; in 216 this ended the window on the app's first open, and 217 changes it). While the lens's own consumer of the microphone (`rayneo_audio_local`) holds the stream,
+an open does not attach and no packet of the HiFi4 goes to it. A stream that is still attached when the window ends
+is taken over by Alone once the graph is removed and the codec released: `D3 serve takeover alone ms=… result=…`;
+the stream thread then goes on with Alone's encoder (`listen_dsp`, `-ENOTSUP`). Any other failed read closes the
+stream and the phone is told (`CLOSED`).
+
+**Lines.** New, all `D3 serve …` (they are forwarded to whoever is registered at that moment, the step's own
+requester or not, and counted `unsent` otherwise): `begin seconds= ch= pickup=`, `window open ms=`,
+`attach n= ms=`, `detach n= packets= ms=`, `pickup ignored`, `wait n= ms=`, `end why= ms=`,
+`takeover alone ms= result=`, `reader gave up ms=`, `refused why=hold`, and the result
+`D3 serve frames= handed= drained= overrun= bytes= gaps= ts_gaps= opens= fifo_high=` followed by the capture step's
+`D3 pace`, `D3 steps` and `D2 rounds` lines. Two more for the guards below: `D3 alone refused why=unverified ms=`,
+`D3 alone refused why=busy ms=`. No line and no report field carries a byte of sound.
+
+**The report.** The link drops and another client connects during the step, so its result is kept until the next
+serve and is part of the microphone report in trial builds:
+`"serve":{"n","why","error","open_ms","attach_ms","end_ms","window_ms","frames","handed","drained","overrun",
+"bytes","gaps","ts_gaps","opens","takeover","ap":[min,mean,max],"stamp":[min,mean,max],"slow","waits"}`. `n` counts
+serve steps since boot and `why` is `"none"` before the first and `"open"` while the window is open, with live
+counters; times are on the boot clock; `takeover` is 1 when none was needed, 0 when Alone took the stream over, a
+negative errno when it could not.
+
+**The link watch.** `dsp_trial_serving()` is true from the window's opening until the graph is removed, and never
+longer than the window's seconds plus 10 s after its opening, so that a stuck step cannot keep the main line's 90 s
+watch quiet for ever. It takes `dsp_lock` for a compare and nothing else.
+
+**What the independent review changed** (codex 6.3 astra read the two coding passes; findings checked in the code
+before they were fixed):
+
+1. *One latch for an unverified removal.* A Remove that fails forces the local codec release and cannot tell
+   whether the HiFi4 still owns its source. From this image `stop_capture` sets a latch on any failed removal, for
+   the capture step and for serve alike, and every way into Alone refuses with `-EIO` and
+   `D3 alone refused why=unverified ms=…` until the `stop` step has verified the HiFi4's stop. Up to 214 a phone
+   open after a failed capture removal started Alone. The latch replaces the capture step's older rule that any
+   failed capture needs a stop before the next one: a capture that failed for another reason and removed its graph
+   no longer blocks a later capture or serve (214 showed a second graph in the same HiFi4 run, rung 18).
+2. *No unbounded wait on the stream thread.* A phone open that has to wait for the trial worker (a capture or a
+   serve that is being removed) waits at most 7 s for the step to end and the service lock together: two removal
+   passes of three 1 s waits each, 500 ms of FIFO set-up, 500 ms of margin. After that the open is refused
+   (`D3 alone refused why=busy ms=…`, `-EBUSY`) and nothing is started. The wait for the announcing line is at most
+   1 s. An attached reader gives up at the watch's own bound (`D3 serve reader gave up ms=…`, `-EIO`, no Alone).
+   The takeover and the close use a try-lock and never sleep on the worker.
+3. *The end reason.* `phone` and `channels` only when a phone open was really waiting; a refused Add
+   (`-ECANCELED` from `smf.c`) is `fault` with its errno.
+4. *A pause is not an end.* The capture step ends on 500 ms without a frame (deviation 8). The serve window does
+   not: the stock logs the 500 ms media wait and keeps reading, and the glasses have shown no capture longer than
+   5 s. Each 500 ms without a frame is counted (`"waits"`, `D3 serve wait n=… ms=…` for the first 8) and the window
+   goes on to its time end. `why` then stays `time`; the step's error is `-EIO` when the whole window had no frame
+   or a sequence gap was counted.
+
+**First time on the glasses with 215.**
+
+1. A HiFi4 capture of 120 s (5 s so far): the FIFO over two minutes, the HiFi4's own sleep requests in a long
+   capture, messages we do not handle (dropped and logged as the stock's `DefaultProcess` drops them), the ICS
+   timestamp that is published once and not resynchronised (table B, ICS static fields and RTC).
+2. Two threads on the capture's data: the trial worker fills the queue, the phone's stream thread empties it.
+3. The link dropped and remade inside a step, with lines unsent while nobody is registered.
+4. The stock encoder's packets in the phone app (TOC `0x5b`, 240 bytes, as firmware 111 sends them).
+5. Alone at level `0x13` with the HiFi4 up and idle, for the seconds between the window's end and the script's
+   reconnect. In 211 and 214 the phone-style open came after the verified stop.
+6. `dsp_trial_serving()` called from the main line's link watch.
+
+**What was shown on the Mac.** The host model's 28 serve cases (attach, detach, reopen, relink, mismatch, early
+open, overrun, five hang cases with their bounds, failed removal, refusal, pause, silence, an empty window, the
+report's maximum length of 1,395 bytes in its 1,536-byte buffer), each with its complete trace checked line by
+line, under the address and undefined-behaviour sanitisers; four mutations of the code (Alone before the release, a
+packet handed twice, a missed deadline, an unexpected line) each fail a case. The default, `--dsp` and
+`--dsp --bth` images are byte for byte as before; the trial image grows by 4,240 bytes. Renode boots the trial image
+idle and runs the injected ladder to the missing audio file with the level raised and lowered around it. Nothing of
+the step has run on the glasses, and Renode has no phone and no HiFi4 program.
+
+### Image 215 on the glasses: two minutes of the HiFi4's sound on the phone, heard clear
+
+Run on the owner's glasses on 2026-12-12 (21:09 to 21:17 China, `KRIS-NUTTX/215` built by the main line from
+`084f48e` with `--lens-revision 105`; its `--release` variant with this branch's arguments is byte for byte this
+branch's `6498afaf…592e`; `trial.py` from `537ebe6`; lines and the report relayed by the main line). 111 came back
+by itself at the end of the trial.
+
+| Step | What the glasses gave |
+|---|---|
+| Low arm (`"sysfreq":0`) | 33 frames in 4003 ms, stamp 60/115/323, `ts_gaps=7`; 8 frames in 1004 ms; readback -5. As 213 and 214. |
+| Raise before the second ladder | `clock khz=196616 fast=11720 level=19`, `hold result=0`; copy checksum `15fa2039` (differs at every flash, as explained under 214). |
+| Capture under the hold | 66 frames in 4002 ms, stamp 60/60/60, slow 0, rung 16 ok; 16 frames in 1003 ms, stamp 59/60/61. As 214. |
+| Serve, the start | `D3 serve begin seconds=120 ch=1 pickup=ahead`, the recorder's tie, rungs 11 to 15 ok, licence 0, first frame after 59 ms, `D3 serve window open ms=149569` (21:12:25.5 China). |
+| Serve, the report | `"serve":{"n":1,"why":"time","error":0,"open_ms":149569,"attach_ms":151005,"end_ms":269571,"window_ms":120002,"frames":2000,"handed":1977,"drained":23,"overrun":0,"bytes":480000,"gaps":0,"ts_gaps":0,"opens":1,"takeover":0,"ap":[48,60,70],"stamp":[59,60,61],"slow":0,"waits":0}` |
+| WFI with the HiFi4 up | ok, 15,119 ms. |
+| Second stop | parts 1 to 6 ok (13,851 ms), then `mux cmu60=0001ff02->0001e702`, `clock khz=47994 fast=11717 level=11`, `hold release result=0 level=11`. As 214. |
+| Afterwards | battery 85 %, link 40/40, the quiet step 98 messages and none lost on Alone, `banks24` ok. |
+| The owner | one press for clear; in their words 「我按了一下了，能听清楚」. |
+
+**What it settles.**
+
+- *A long capture holds real time.* 2000 frames in 120,002 ms, every stamp 59 to 61 ms, no pause of 500 ms
+  (`waits` 0), no sequence gap, no stamp jump. The first HiFi4 capture longer than 5 s behaves as the 4 s ones.
+- *Two threads on the packets.* 1977 packets handed and 23 drained make the 2000 read; the 23 are the 1436 ms
+  before the app's open. `overrun` 0: the stream thread never fell 480 ms behind the worker.
+- *The link remade inside the step.* The script let the link go at the window's opening, the app connected and its
+  one plain open attached 1.4 s later (`opens` 1), and the script came back after the window and read the kept
+  report. The main line's 90 s watch did not end the trial during the 120 s.
+- *The stock encoder's packets on the phone.* The app decoded them and the owner heard speech: 2028 packets of
+  240 bytes received, none undecodable (1977 from the window and 51 from Alone in the three seconds after it), six
+  sentences transcribed, one speaker (rayneo-fe's numbers from the phone; `docs/TRIAL-215-RESULT.md` on the main
+  line, `86c51e3`).
+- *What the owner heard was the HiFi4's sound.* The app's own times put the recording at 21:13:08.0 to 21:13:42.2
+  China, inside the span between the attach (21:12:27.0) and the window's end (21:14:25.5). With that D2's last
+  check, the sound is listened to, is passed for one channel.
+- *Alone after the HiFi4's graph.* `takeover` 0: after the verified removal Alone took the still-open stream over,
+  at level `0x13` with the HiFi4 up and idle, until the script's reconnect dropped the app's link. The WFI step,
+  the stop and the lowering after it ran as in 214.
+
+**What it does not settle.**
+
+- How good the sound is beyond one listener's ear: no levels in this image, one channel (mode 4) only, no
+  comparison with firmware 111's sound, nothing on the algorithm's effect. D3 (two channels, levels) is the stage
+  for that.
+- Loss on the link by sequence numbers. The open was the plain one-channel `{"rc":1}`, and `audio_message`
+  writes the sequence (field 5) only for a tagged stream (flags or two channels), so these packets had none. The
+  count above is the evidence for 215; a two-channel stream carries the field.
+
+**A fault it showed, ours.** The lines logged while the script was away (n = 529 to 547: the attach at
+`ms=151005`, the end, the result, `takeover alone ms=269593 result=0`, `serve done` after 120,211 ms) are in the RAM
+log, and one of them is broken: the stream thread's takeover line stands in the middle of one of the worker's
+`D3 steps ap=…` lines. `dsp_log` hands whole lines to the trial stream under the lock, but writes the board log
+through `boot_write`, which appends character by character, so a thread of higher priority can cut into a line.
+No memory is at risk; a line reader can misread the log. From the next image `dsp_log` serialises its board-log
+write in trial builds. Before 215 I had judged the logging safe for two threads from `dsp_log` alone, without
+reading `boot_write`'s body.
+- `pickup=ahead` in the begin line with one channel is the default label of an unused argument (the graph is the
+  capture step's, mode 4). The next image prints it for two channels only.
+
+**The verification behind the image.** `v27` on `dd56ace` (this branch with the main line's link watch): 17
+builds, pairs identical, the default, `--dsp` and `--dsp --bth` images byte for byte as `v26`
+(`7b39ebf9…`, `a3d8c9d5…`, `7752312e…`), the trial image 2,690,328 bytes (`93282da0…`). Every suite ended with 0
+(both host suites, the image checks of three images, the BTH host cases, display, audio host, the four scripted
+phone suites, the licence in Unicorn and in Renode, six Renode modes of the DSP path, sysfreq, power, five Renode
+modes of the BTH path) except the image check of the trial image, which still expected the phone stream's two
+entries only in the service build; `084f48e` corrects that expectation (tests only) and all four image checks
+pass. Release images of `084f48e`: trial at lens revision 105 `6498afaf…592e`, at 107 `661d2ea1…b223`, `--dsp`
+`97fb55ce…c4b7`, `--dsp --bth` `42f5572a…a201`.
+
+### Image 216: two channels through the serve step
+
+215 passed D2's last check for one channel. 216 runs the same step with the two-channel stream, as the app at
+lens revision 107 opens it: `{"d3":"serve","seconds":120,"ch":2,"pickup":"around"}` (the app's open is
+`{"rc":1,"ch":2,"pickup":"around","fast":0,"lag":500,"rate":2}`; facts from rayneo-fe). The graph is source `0x1c`
+and the recorder with the stock's stereo preset; by the readings a FIFO frame is 248 bytes, an 8-byte prefix and
+one 240-byte 20 ms Opus packet with the stereo bit. The stream answers the app's open with result 0 and rate 0
+(20 ms), whatever rate was asked (`open_stream`; from image 217 a trial build gives the rate asked: "The rate"
+under "Image 217").
+
+The mode reaches the HiFi4 twice, as in the stock: `source_start` stores 3 in the shared mode byte, whose address
+the Add's options carry (`upalgop=[opOther0=#…]`), and sends the Mode Set (`0x094` on `0x1c`, selector 1, the
+words `MODE` and 3, 44 bytes) before the Add. The stock's setter (`0x10555d44` in 1.0.7.22, checked by me: it
+returns on an unchanged value with "mode is same", else stores the byte and for 2 or 3 sends the Set when
+`smf_stream_check(0x1c)` passes, which tests the number's range and not whether `mic0` runs) does the same on a
+change of mode, so the Set of a first recording precedes its Add there too. What the HiFi4 answers to a Set for
+a stream that is not there yet is not known from the glasses; the AP takes either answer and logs it
+(`D2 set reply id=1c selector=01 flags=… len=44`; not printed in 216, whose four reply lines of the boot were
+used up before the serve step: see "Image 216 on the glasses"). A two-channel stream is tagged, so
+its type-59 messages carry the sequence (field 5) and the mode (field 6) and the phone can count what the link
+lost. The owner speaks for about ten seconds, then another voice speaks for about ten seconds; the app's own
+levels per channel (`db0`, `db1`) over the two parts say which slot is the wearer.
+
+What changes in the firmware, trial half only:
+
+- *The queue* between the worker and the stream thread holds 480 ms of sound for either kind: 24 packets of
+  20 ms with two channels, 8 packets of 60 ms with one, as in 215.
+- *Content checks do not end a two-channel serve window.* The byte stream of the stereo preset (an 8-byte head,
+  a 240-byte packet, and so on) is what the stock AP's recorder thread reads on the real glasses in the firmware
+  in service (it reads 248 bytes and drops 8; lens-native `firmware/docs/MIC-MODES.md`, and the owner's
+  two-channel recordings since firmware 107). What our own reader has not met is how the HiFi4 cuts that stream
+  into FIFO descriptors. So inside a two-channel serve window (`serve_tolerant`: from the graph's start to the
+  last poll, read from the window's own state, no flag to forget) a frame of another size, or one whose Opus
+  header does not fit (stereo bit, 20 ms), is consumed and counted (`"odd"`), not handed on, and the first 8 are
+  logged as `D3 serve odd n=… why=size bytes=… id=…` or `D3 serve odd n=… why=opus toc=… id=…`. A frame of the
+  wrong size is not read at all. Only a frame inside the FIFO is passed over: the `order` and `place` checks
+  stay fatal, and an odd frame that points outside the FIFO (a direct descriptor, whose offset no check covers
+  and whose end would become the shared read position) is refused by its size as before. One channel, the
+  capture step and the service build keep deviation 12 as it is.
+- *The first-frame line* (`D3 first frame len=248 hex=…`: the head's 8 bytes and the packet's format bytes, the
+  coded sound as zeros) is owed until a frame is accepted, so odd frames at the start do not lose it.
+- *The serve loop rests* 5 ms after 16 frames without an empty poll, so that a writer which never leaves the FIFO
+  empty cannot keep the threads below the worker from running for the whole window.
+- *What the link did not take.* `"refused"` in the report counts, from our end, the window's packets that
+  `rayneo_link_send_sound` pushed out of its queue or failed to send; a send that ends just after the window has
+  closed is not counted, so the number can be short by the last packets. The link's own `soundDropped`, which
+  the main line's script reads before and after the window, is the whole count. Nothing on R8's link has carried
+  50 sound packets a second so far (Alone sends about 17 to 19 messages a second), and in the window the phone
+  app's own connection carries them.
+- *The report* ends with `"ch"`, `"odd"`, `"refused"`. The begin line prints `pickup=-` with one channel.
+- *One line at a time in the board log.* `dsp_log` and the two other writers in `dsp.c` hold the scheduler
+  (`sched_lock`) around `boot_write`: no other thread runs until the line is out, about 2.4 ms for the longest
+  line at 921600 baud. 215's broken line was two threads in `boot_write`. A mutex was the first version; this
+  NuttX configuration has no priority inheritance, so the stream thread (110) could have waited on the worker
+  (95) for as long as threads between them kept running. Interrupts are served as before, and lines of other
+  modules that call `boot_write` themselves are outside it.
+
+Not in 216: a pickup change on the running graph (Mode Set `0x094`; a change from the app is still ignored with
+its line), PCM and levels of our own, mode 2. The app falls back to one channel for five minutes when no
+two-channel packet comes within 2 s of its open, when more than 5 % of the due frames are missing over 30 s, or
+when the stream is more than 3 s behind for 10 s: the first is met by the attach when frames are accepted (the
+next packet follows within 20 ms), the second is what the link decides. If every frame were odd the phone would
+get no sound: an app that then closes and opens one channel ends the window with `why=channels` and Alone
+serves it; an app that stays is served nothing until `why=time` with error -5. Either way the first eight
+`D3 serve odd` lines say what the frames were.
+
+**First time on the glasses with 216.**
+
+1. The Mode Set before the Add and its answer; the Add of `0x1c` and its licence exchange on the real HiFi4;
+   the stereo recorder preset, its frame layout and its pace at level `0x13` (6000 frames in 120 s are due).
+   Whether mode 3 is in force is not read back (the stock does not either); the levels of the two parts are the
+   evidence.
+2. 50 packets of about 250 bytes a second through R8's link, on a connection the phone app made.
+3. Alone taking a still-open two-channel stream over at the window's end (Alone's two channels have run in every
+   trial's quiet step, but not as a takeover).
+4. The scheduler held for each board-log line of `dsp.c`.
+
+**How the code came to be.** The changes were written by codex gpt-6.3-astra; its run was ended by its provider's
+content filter after the firmware part and most of the tests. It was not retried. By hand after that: the
+board-log serialisation, and the first-frame line put back to its head and format bytes for an accepted frame
+(the run had blanked it to the TOC alone).
+
+**What the independent review changed** (a second codex gpt-6.3-astra run, reading only; its nine points checked
+against the code before acting on them):
+
+1. An odd frame outside the FIFO was passed over and its unchecked end published as the read position: now
+   refused by its size (case `serve-bad-direct`, and a broken build that passes it over fails).
+2. The board-log mutex could hold the stream thread up behind lower threads (no priority inheritance): replaced
+   by holding the scheduler for one line; the host suite now compiles the device's own `log_write` and a build
+   that leaves the scheduler held fails.
+3. `toc=` of an odd frame and the first-frame head rest on the head being 8 bytes: left as they are, on the
+   evidence above that the real glasses' stream has that head; the byte printed for an odd frame is the one
+   that failed the header test, which is the point of printing it.
+4. A writer that floods descriptors could starve lower threads: the loop rests (above). No test drives it.
+5. An all-odd window on the real phone: described above.
+6. `refused` can miss the last sends: described above; `soundDropped` is the whole count.
+7. Odd frames at the start lost the first-frame line: now owed until an accepted frame (case `serve-odd-size`).
+8. One channel had changed beyond its begin line (queue of 24, tolerance): the queue is 8 again with one
+   channel (case `serve-overrun-mono`: 8 of 16 lost) and tolerance is for two channels only. No case feeds a
+   malformed one-channel frame into a serve window.
+9. Test blind spots: the tolerance is no longer a flag that a path could leave set; the first-frame pattern
+   now names the head bytes and the TOC.
+
+**The verification behind 216.** `v28` on `a92b639` (this branch with the main line's `trial.py` for 216 and its
+test stub for the phone app's build 19), tree clean before and after: 17 builds, the pairs identical; default,
+`--dsp` and `--dsp --bth` build to the bytes they had before 216 (`7b39ebf9…`, `a3d8c9d5…`, `7752312e…`); the
+trial image from the tree is 2,690,912 bytes (`47447e54…`, 584 bytes more than 215's). Release images of
+`a92b639`: trial at lens revision 107 `24737a06350d1298b75e91dedfe87c080b224e62e1c67a5cbf33fb03b5a7b7fa`
+(2,690,984 bytes, the variant for 216), trial at 105 `5f4e547c…`, `--dsp` `6d435411…`, `--dsp --bth`
+`4f224e0d…`. Every suite passed: the host model (18,097 checks; the trial half with 39 serve cases, eleven
+two-channel stream cases again under ASan and UBSan, 147 trace mutations and the broken builds that must fail),
+the four image tests, the BTH host suite, display, the audio host test with the phone app's own decoder, the
+scripted phone cases, the licence in Unicorn and Renode, and Renode for the DSP start, the refused clock hold,
+both trial modes, the clock, power and the five BTH modes. Nothing of 216 has run on the glasses.
+
+### Image 216 on the glasses: two channels at real time, and a window that my rule ended after 2.6 s
+
+Run on the owner's glasses on 2026-12-12, 23:37 to 23:41 China time: build commit `a92b639`, release image for
+lens revision 107 (`24737a06…`), phone app build 19 with bundle 2026.12.12-3. The main line's account is
+`docs/TRIAL-216-RESULT.md` (`b1473bb` on main); the phone's side is rayneo-fe's. The owner recorded nothing and
+heard nothing: the window was over before a recording could start.
+
+| Step | What the glasses said |
+| --- | --- |
+| Low arm (`capture0`) | 35 frames in 4000 ms, stamps 60/112/323, `ts_gaps` 7; 8 frames in 1004 ms: as in 214 and 215 |
+| Raise and hold | `khz=196557 fast=11715 level=19`, hold result 0, copy `b801447e = b801447e` |
+| Capture under the hold (one channel) | 66 frames in 4002 ms, stamps 60/60/60, slow 0; 16 frames in 1002 ms; `capture done result=ok ms=5456` |
+| Serve start (two channels) | `D3 serve begin seconds=120 ch=2 pickup=around`; codec ok; Add of `0x1c` acknowledged; licence status 0; FIFO at `1bd73880` |
+| First frame | `D3 first descriptor bytes=248 id=0 stamp=30 direct=00000000 start=400`; head `000000f0 01000000`; TOC `0xbc`; first frame 35 ms after the start |
+| Window | `D3 serve window open ms=148486`, `D3 serve end why=channels ms=151083` |
+| Summary | `frames=130 handed=0 drained=130 overrun=0 bytes=32240 gaps=0 ts_gaps=0 opens=0 fifo_high=1`; `D3 pace n=130 ap_ms=11/19/37 stamp=20/20/20 slow=0`; rungs 17 and 20 ok; `serve done result=error errno=-125 ms=2805` |
+| After the window | Alone served the app's one-channel stream for 93.5 s (phone: 1559 packets, none undecodable, field 6 on all) |
+| End | `trial: no link for 90 s after d3, ending`, `R8-BOOT: reset: trial over`; firmware 111 came back by itself. No fault, panic, assert or watchdog line |
+
+**Why the window ended (my fault).** The app, when it connects, opens the microphone for its wake word first:
+`{"rc":1,"flags":1}`, one channel, at 23:39:27.1. The recorder's two-channel open comes only when the owner starts
+a recording, as a close and a new open. The step's rule ended a two-channel window on a one-channel open
+(`why=channels`). Both facts were known before the image went out (rayneo-fe had described the order for 215, and
+this document's own text for 216 names the rule); the app's real sequence was not walked through the rule and the
+host model had no case for it. Since then the host model replays the app's sequence as its session gives it.
+
+**Why the glasses reset (the main line's watch).** After the window `dsp_trial_serving()` is false and the trial's
+link watch counts from the phone's last ATT write. The app only listened, so 90 s later the watch ended the trial
+although the link was up. Fixed by the main line (`b0850d7`, merged here as `f9cbe3d`): completed packets count as
+the phone's life.
+
+**A log line I announced and that could not come.** `D2 set reply` is printed for the first four Set answers of a
+boot. Each capture step starts its graph twice and each start has one licence Set, so the two capture steps
+before the serve step use all four; the serve start's answers (the Mode Set's and its licence Set's) were not
+printed, in 215 neither. I had counted two. What the HiFi4 answered to the Mode Set before the Add is therefore
+not known from this run and cannot be recovered from it. From 217 the count starts anew with every graph start
+(trial builds).
+
+**What 216 settles.**
+
+- The Add of `0x1c`, its licence exchange and the stock's stereo recorder preset on the real HiFi4, after a Mode
+  Set sent before the Add (whatever its answer was, the start went through).
+- The frame layout, seen by our own reader for the first time: a descriptor of 248 bytes, an 8-byte head
+  `000000f0 01000000` (240 as a big-endian length, then a word not named yet) and a 240-byte Opus packet whose TOC
+  `0xbc` is configuration 23: CELT, wideband, 20 ms, stereo, one frame. 130 frames, none odd.
+- The pace under the hold at level `0x13`: 130 frames in 2597 ms, every stamp 20 ms, no gap, FIFO never above one
+  frame.
+- The verified stop and quiesce of the two-channel graph (rungs 17 and 20), and Alone running for 93.5 s after it
+  with the HiFi4 up.
+- The board-log lines of `dsp.c` came out whole (the scheduler is held for each).
+
+**What it does not settle.** Nothing of two channels reached the phone: the link at 50 packets a second, the
+takeover of a two-channel stream, the levels of the two channels (which one is the wearer, whether mode 3 is in
+force) and the listening are all open. They are 217's.
+
+### Image 217: the serve window follows the phone
+
+216 showed that a window fixed to one kind of stream does not fit the phone app. 217 changes one thing: a serve
+window serves whatever the phone opens, and switches the HiFi4's graph when the phone asks for the other kind.
+
+**The app's sequence** (App build 19 with bundle 2026.12.12-3; read by me in `GlassesMicSource.swift` and
+`apps-mic.js` of lens-native at `f72c421`, and given step by step by rayneo-fe):
+
+1. At a connection, after the IDENT, the wake word opens one channel: `{"rc":1,"flags":1}`.
+2. The owner types 开始录音. Kris' conversation holds the same stream; the recorder asks for two channels, which
+   wait until Kris has hung up (1.2 s after his words, 12 s at most).
+3. Then `{"rc":2}`, a wait until no frame has come for 0.3 s (2 s at most; it does not wait for the CLOSED
+   report), and `{"rc":1,"ch":2,"pickup":"around","fast":0,"lag":500,"rate":2}`.
+4. A frame with the stereo bit and that pickup must come within 2 s of the open, else every holder falls back to
+   one channel (a close and `{"rc":1,"flags":1}`) and the two channels are tried again after 60 s.
+5. While two channels run: an OPTIONS answer other than 0, more than 5 % of the frames due missing over 30 s, or
+   more than 3 s behind for 10 s put the stream back to one channel for five minutes.
+6. The owner types 停止录音: the stream stays two channels while Kris' conversation holds it, then `{"rc":2}`,
+   0.3 s, `{"rc":1,"flags":1}`.
+7. After that change fewer than a quarter of the frames due within 3 s make the app close, wait 1.5 s and open
+   once more.
+8. On any stream: fewer than half of the frames due in two 10 s windows in a row (the first 3 s after an open are
+   not judged) and the microphone counts as sick: every new hold is refused, the standing holders let go, and
+   after 60 s one more open is tried.
+
+Rule 8 is why a first idea for 217, to leave the one-channel open attached without sound until the recorder's
+open came ("parked"), was dropped before any code: about 23 s after such an open the app would refuse the
+recorder's hold. The stream must never be silent.
+
+**The rule.** `ch` and `pickup` of the step's command say which graph the window starts with. An open that asks
+for the graph in force attaches, as before. An open that asks for another one (the other kind, or with two
+channels another pickup or another rate) while no stream is attached makes the worker switch: the verified stop of the running
+graph, the start of the asked one and its first frame, the same pair the capture step runs between its two
+measurements. The open waits for it (4 s at most, then it takes the old way to Alone, which ends the window with
+`why=phone`). `why=channels` is gone. A switch is not begun after the window's time; a failed one ends the window
+with `why=fault`.
+
+No new message goes to the HiFi4: every start stores the mode in the shared byte (4 for one channel, no Set; 2 or
+3 and the Mode Set before the Add for two channels), as since 216. By 216's own log a start and a stop together
+took 208 ms, so a switch should take 0.2 to 0.3 s of the app's 2 s.
+
+**The rate.** The app's two-channel open carries `"rate":2`: 60 ms packets, 16.7 a second (rate 1 = 40 ms, rate
+0 = 20 ms; a packet is 240 bytes at every rate). It asks so because the stock-based firmware could not carry the
+stock stereo preset's 50 packets a second (there the glasses sent 50 and the phone received 23 to 28: lens-native
+`firmware/docs/MIC-MODES.md` §12.1), and revisions 107 to 111 answer it by adding the recorder with other `br` and
+`dms` values. Until image 216 R8's HiFi4 path ignored the rate, answered rate 0 and sent the preset's 50 packets;
+whether R8's own link carries them was not asked before 216, where nothing of two channels reached the phone.
+The facts, collected before 217 went out:
+
+- R8's sender has no limit per connection event (`send_data()` in `nuttx/rayneo_ble.c` hands packets to the
+  controller while it has credits: 22 buffers of 260 bytes); on the glasses the link is interval 24 (30 ms), MTU
+  515, 2M PHY, data length 251 (the main line).
+- Bursts of 27 kB went through at 34.8 to 69.2 kB/s in the link steps of 213 to 215 (the main line), each under
+  a second. Sustained, the phone has never counted more than 5.7 kB/s from R8 in any 10 s, and the two sound
+  streams R8 has carried (215: 2028 packets, 216: 1559) were 16.7 packets a second, about 4.1 kB/s, without a
+  loss (rayneo-fe). 50 packets a second are about 13 kB/s.
+
+So 4 kB/s is shown for minutes and 13 kB/s for no longer than a second, and a miss costs the owner a broken
+recording (the app goes back to one channel after 30 s with more than 5 % missing). 217 therefore gives the rate
+the app asks, in trial builds:
+
+- The stream thread passes the open's rate to the HiFi4 path (`audio_dsp_serve_rate()`, taken by the next
+  `audio_start_opus()` of the same thread); the rate is part of the graph in force beside the pickup, so a
+  two-channel open with another rate switches. The step's own two-channel start is rate 0, as in 216.
+- The recorder is added with the strings revisions 107 to 111 pass (lens-native `firmware/patches/mic.c`; only
+  `br` and `dms` differ from the preset): rate 1 `…br=#48000,dms=#400,ch=#2,haveHead=#1,application=#2048`, rate 2
+  `…br=#32000,dms=#600,ch=#2,haveHead=#1,application=#2048`, rate 0 the preset.
+- The OPTIONS answer carries result 0, the rate in force and the bound in frames of that length (`"lag":500`: 25,
+  13 or 9).
+- The reader takes the packet's length from the rate: the Opus header check, the late count and the queue between
+  the worker and the stream thread (480 ms: 24, 12 or 8 packets).
+- What rate 2 looks like on these glasses was measured on revision 111 before the image went out (rayneo-fe, 153
+  packets, format bytes only): every packet 240 bytes, config 11 (SILK wideband, 60 ms) with the stereo bit, as
+  TOC `0x5f` with count byte `0x41` (one padded frame; about two in three), `0x5f` with `0x01` (about one in
+  five) or `0x5c` (code 0; about one in six); one packet per 60 ms; the first 362 ms after the open. The reader
+  accepts all three, and the host model sends these three. Rate 1 has never been measured on the glasses (the
+  app does not ask it); its packets in the model are an analogy and marked so.
+- Because the reader has not met these frames on R8, a check of ours must not make the window silent: in a
+  serve window a frame of the right size whose Opus header is not the expected one is counted and logged as
+  before and then handed on to the phone, which reads each packet's length from its own TOC. A frame of another
+  size is still dropped (row 28).
+
+The non-trial `--dsp` build still answers rate 0 with the preset (row 32); its bytes did not change.
+
+The one-channel stream from the HiFi4 carries field 5 when flags are asked and never field 6: that path has no
+voice flag, and field 6 with bit 2 would say "reported and silent". The app then hears as on revision 105
+(rayneo-fe checked its gate: `noFlags` passes the sound through). Two-channel packets always carry field 6
+(`0x28` around, `0x18` ahead) and field 5.
+
+**What the stock does here, and where we differ.** The stock AP runs one recording at a time and does not wait:
+a two-channel close only queues a message for its record thread, a one-channel open runs at once, and when the
+old recording still runs the new one fails without a report and the stream stays mute (lens-native
+`firmware/docs/MIC-MODES.md` §12.12, 1.0.4.12 AP). Ours stops the running graph and checks the stop before it
+starts the next. This is in the deviations list.
+
+**New lines and report keys.** Existing lines keep their text; a window without a switch logs what 216's did,
+apart from the reply lines below.
+
+- `D3 serve switch n=%u from=%u to=%u pickup=%s ms=%lu` when a switch begins (`pickup=-` for one channel).
+- `D3 serve part n=%u ch=%u ms=%lu frames=%lu handed=%lu drained=%lu overrun=%lu gaps=%lu ts_gaps=%lu ap_ms=%u/%u/%u stamp=%u/%u/%u slow=%u`
+  for the part that ends there, and for the last part of a window that had switches. A part runs from its graph's
+  first frame; that frame is read by the start and not counted, as before.
+- `D3 serve rate n=%u rate=%u frame_ms=%u` before a two-channel start made for an open (after the verified
+  stop), and `D3 serve odd2 n=%u toc=%02x count=%02x id=%lu` beside a `D3 serve odd … why=opus` line whose packet
+  is code 3 (the count byte on record).
+- `D3 serve switched n=%u ch=%u took=%lu result=%d ms=%lu` when it ends: `took` is the time from the phone's open
+  to the new graph's first frame.
+- The final `D3 serve frames=…` line holds the window's totals; the final `D3 pace` and steps lines hold the last
+  part, because parts of different packet lengths cannot share one statistic.
+- The report keeps `"ch"` as what the step was asked to start with and gains, after `"refused"`:
+  `"kind"` (the graph in force, 1 or 2), `"switches"` (finished attempts, failed ones included), `"two_ms"`,
+  `"two_frames"`, `"two_handed"` (the two-channel parts), `"one_ms"` (the one-channel parts) and `"two_rate"` (the
+  rate of the two-channel graph last in force; 0 when none ran); the times run live. A part's time starts at its first frame, so `one_ms + two_ms` is the window less the switching time. The
+  longest report is 1499 bytes of 1536.
+- `D2 set reply` is printed for the first four Set answers of every graph start in trial builds (of a boot in the
+  others). A one-channel start has one (the licence Set), a two-channel start two (the Mode Set and the licence
+  Set).
+
+Lines with a limit, counted against 216's real log: `D3 serve wait` and `D3 serve odd` print their first eight of
+a window; the first-descriptor, first-frame, codec, licence and FIFO lines print once per graph start; the lines
+for messages our handler does not know (`D2 event` 8, `D1 smf` 4, `D2 job` 4, unsupported 8, invalid 4, refused 4
+per boot) were not used at all in 215's and 216's logs, so a new message at a switch would be printed.
+
+**How the code came to be.** Written by codex gpt-6.2-sol from the brief
+`stock-audio-study/briefs/D3U-window-follows-phone.md`; the report key `one_ms` was added by hand (asked for by the
+main line's `trial.py`, which judges one-channel frames against `one_ms/60` and two-channel frames against
+`two_ms` over the packet length that `two_rate` gives). Read line by line by me, then by a second, independent reviewer (codex gpt-6.3-astra, read-only,
+brief `D3U-review.md`), then fixed by codex gpt-6.2-sol (`D3U-fix.md`).
+
+**The rate, a second round.** After the review a question came up that should have been asked before 216: does
+R8's link carry the two-channel stream at all ("The rate" above). The change was written by codex gpt-6.2-sol from
+`stock-audio-study/briefs/D3V-rate.md` and read by me; two things in it were changed by hand: it let go of the
+service lock around the new `D3 serve rate` line between the verified stop and the start (the line is now printed
+like the lines beside it, with the service lock held, so nothing else can take the graph in between), and it had
+rewritten a test of the build script's `--confirm` guard that has nothing to do with the rate (put back).
+
+**What the second independent review found (the rate).** Read by codex gpt-6.3-astra, read-only, from the brief
+`D3V-review.md`; fixed from `D3V-fix.md`. Nothing that must change for the app's sequence. The hand-off of the
+rate, the graph's ownership across switches, the options strings (equal to the ones in service, all of one
+length), the reader at 20, 40 and 60 ms, the queue's arithmetic and the lock rules checked out; Alone's takeover
+after a rate-2 graph gives 60 ms packets (three 20 ms frames in one packet), as the stream's status says.
+
+Changed after it:
+
+1. *The first frame's line and an unknown layout.* Since an unexpected header is handed on, such a frame also
+   reached the line that prints a frame's first bytes, and that line prints the first eight bytes of a two-channel
+   frame as the recorder's prefix. With the layout the glasses have shown that is right; with another layout
+   those bytes could be coded sound. Now a frame whose header is not accepted and whose first eight bytes are not
+   `00 00 00 f0 01 00 00 00` gets the same line with all-zero hex.
+2. *Tests added*: that prefix case; Alone's packet length after a takeover at rate 2 and at rate 0; a second
+   window in the same boot after a rate-2 graph; the late count at 60 ms; which packets an overrun keeps.
+
+Known and left as they are:
+
+- *A pickup change on a running two-channel stream* changes the label only: field 6 follows the request while
+  the HiFi4 graph keeps the mode it was started with (row 27), and OPTIONS answers 5, which the app takes as a
+  refusal and answers with one channel for five minutes. Revisions 107 to 111 answer 5 as well. Not in the
+  trial's flow: only live translation asks `ahead`, and the recorder's stream comes by a fresh open (rayneo-fe).
+  The cure is the Mode Set on the running graph, a later image.
+- *Losses before the sequence number.* Field 5 is given when a packet leaves the queue between the reader and
+  the stream thread; packets that queue drops (`overrun`) leave no hole in the phone's sequence. A result names
+  `overrun`, the main line's `soundDropped` and the phone's gaps side by side.
+- *A window with two rates.* `two_ms` and `two_frames` add up over all two-channel parts and `two_rate` names
+  the last one, so `trial.py`'s count holds for a window with one rate only. 217's run has one.
+- *A report taken during a switch* can show the stream's status from before beside counts from after (the
+  status is copied without a lock; the main line's code).
+- *Rate 1* has not been measured on the glasses; the app does not ask it.
+- Not shown by any test: that the phone decodes what R8 hands on, and the real link. The run shows both.
+
+**What the independent review found.** Nothing that hangs or freezes on the ordinary paths; no log, sleep or
+wake-up inside `dsp_lock`; the mode handling right for every start a switch makes; the totals, the 32-bit formats
+and the report's size right; the phone script in the host model equal to the app's requests, order and gaps.
+
+Changed after it:
+
+1. *An abandoned switch.* The waiting open cleared the switch state when it gave up after 4 s, whatever the worker
+   was doing. With a verified stop that took longer (it cannot be cancelled), the old kind was still named in the
+   report while no such graph existed, and the app's queued one-channel open could attach and then be fed the
+   new, two-channel graph's packets under a one-channel label. Now only the worker ends a running switch: an open
+   that gives up leaves the state running and marks it abandoned, and any open that arrives while a switch runs
+   takes the way to Alone, which ends the window with `why=phone`.
+2. *The part's end time* is taken inside the same `dsp_lock` section that ends the part, so a report read during
+   a switch cannot count the part further than its line says.
+3. *Tests added*: the abandoned switch; another FIFO address at every graph start, the old block poisoned; one
+   channel → `around` → `ahead`; which source and pickup Alone is started with after switches; the first
+   one-channel stream's packets; a source Add that is never acknowledged.
+
+Known and left as they are:
+
+- *A graph that stalls after its first frame.* The worker counts 500 ms waits and the window goes on to its time,
+  as since 215; an attached stream gets nothing until Alone takes over. The app marks the microphone sick after
+  about 23 s of that (rule 8). A switch makes one more start per recording, so one more chance of it. If it
+  happens the wait lines say so, and the app's state ends with the trial (the glasses reboot into 111).
+- *A lens page that takes the microphone locally* during a switch (while the phone's stream is not open yet) can
+  queue its own open and close behind the phone's and so close the phone's stream. The arbitration in
+  `nuttx/rayneo_audio.c` is the main line's and unchanged; a switch widens that moment from nothing to about
+  0.3 s. Not reachable in 217's flow (the main line's answer): the only local taker is `kris_ui.c`, on the
+  phone's VOICE_UPDATE "listen" or a FEATURE_ACK, and app build 19 sends neither to a KRIS-NUTTX; `trial.py`'s
+  pages do not use the microphone. It becomes real when R8 counts as ours for the lens.
+- *A cancel while the FIFO is being allocated* (an open that gives up after 4 s, or an open before the window) can
+  leave an allocation on the HiFi4 that the AP does not free. Inherited from 215; the block is asked for by name.
+- *An explicit `{"rc":2}` gets no CLOSED report* from R8's stream (never did); the app does not wait for one.
+- *Limits per boot* remain on the lines for messages our handler does not know; 215's and 216's logs used none of
+  them.
+
+**First time on the glasses with 217.**
+
+1. A switch from the one-channel graph to the two-channel one inside a window, on the phone's request: Remove of
+   `0x1d`, Mode Set, Add of `0x1c`, first frame, with the app's 2 s running.
+2. Two-channel packets to the phone, and the two-channel recorder added with other values than the stock
+   preset on R8: 60 ms packets (rate 2), 16.7 a second of about 250 bytes, the app's own checks on them (rule
+   5), its levels per channel. The same HiFi4 program has made such packets for revisions 107 to 111; R8 has
+   not asked for them before.
+3. A one-channel start after a two-channel graph in the same HiFi4 boot (mode byte back to 4, no Set).
+4. The Mode Set's answer in the log (`D2 set reply id=1c …`), now that every start prints its own.
+5. Alone taking the stream over at the window's end after switches.
+
+**What the owner does.** When the lens says so: type 开始录音 to Kris on the phone, speak for about ten seconds,
+let another voice speak for about ten seconds (a person or a video), type 停止录音, play the recording back, and
+press the crown once if both parts are clear.
+
+**How to read the levels** (rayneo-fe, measured on revisions 107 to 111): the array channel is 20 to 40 dB above
+the bone channel whenever anyone speaks; the wearer shows the smaller gap (about +23 dB), another voice the
+larger one (+28 to +41). The owner's part must show the smaller gap. The other way round means the channels are
+swapped.
 
 ### The 1.0.4.12 live stop
 
@@ -898,11 +1810,12 @@ lock already released. Stock asserts on missing ACK. R8 ends after part 1 with `
 the request bit and sleep hold, and leaves reset to the trial script. There is no CPU reset, clock,
 doorbell cleanup, PSC or shared-state cleanup store after the missing ACK. A semaphore timeout
 also truncates the stop at its phase and latches the fault. If the ladder never released
-the CPU, the stop skips the AXI request and release. It accesses the two sleep bytes only when the
-banks and island are accessible. With a live stop, it zeroes the DSP's companion byte
-`0x212fffeb` beside the request byte as required for this trial. Stock's AP deregistration stores
-only `0x212fffe9`. The DSP supplies the companion at image offset `0xe6545`. The sleep and wake
-IRQ helpers clear NVIC pending bits as well as masking the lines. Timer cancellation and the stock
+the CPU, the stop skips the AXI request and release. The previous R8 stop gated writes to both sleep bytes
+on the HiFi4 bank and island readbacks. D1-S matches stock deregistration (`0x10613c` / `0x10627c`) and
+clears the request `0x212fffe9` in the AP DTCM device alias after CPU reset. It preserves the companion
+`0x212fffeb`, which the DSP sets to zero before WAITI (`+0xe6545`). R8 detaches both vectors using
+NuttX's vector-table critical section. The mask stores leave NVIC pending bits for the next registration
+to clear. Timer cancellation and the stock
 CP and bus vote bytes belong to the stock sleep policy. If the DSP power-down timer is the active
 head, `hwtimer_stop` also clears `0x80` at `0x40083028`, acknowledges at `0x4008302c=1` and
 clears NVIC IRQ 59 pending at `0xe000e284=0x08000000` (`0x1099ae`, `0x1099c6`, `0x1099f0`)
@@ -912,8 +1825,8 @@ timer follows, it reloads `0x40083020=max(2, ticks)-1` and sets `0x80` at `0x400
 read-back in part 6 retains the 10 ms bound and learns reset-bit polarity at release.
 
 The R8 IPC implementation retains the stop fence, private-ring teardown and notify-ID handling.
-It detaches and clears the pending RX/TX lines, clears `0x249` at CMU `+0x94`, zeroes the AP's
-channel pointer at `0x20afffa0`, and detaches the watchdog IRQ 12 before requesting AXI idle.
+It detaches and clears the pending RX/TX lines, clears `0x249` at CMU `+0x94`, and detaches
+the watchdog IRQ 12 before requesting AXI idle. Both channel pointer words remain in HiFi4 TCM until the next start.
 Stock's IPC bookkeeping uses its own records, callback and vote state, and leaves watchdog IRQ 12
 alone on this path. Both profiles clear the ring record in part 5 after successful IPC close and
 isolation, then run `smf_finish()` before the final read-back. A stop that reaches isolation still
@@ -943,22 +1856,24 @@ mask is zero, so its shared-bank helper produces no hardware store.
 R8 bounds the 16-tick PSC delays to 2 ms each. The stock loop uses the slow counter. Nominally
 16 ticks are about 0.98 ms at 16,384 Hz. The live rate remains to be measured. R8 checks and
 stages the NOR image into PSRAM as described in D1, uses the image's vector, waits 2 ms in the
-worker, and probes reset polarity. The IRQ helpers add masks/pending clears, and the existing
+worker, and probes reset polarity. The watchdog helper adds a mask/pending clear, and the existing
 watchdog attach runs under the local lock with the final AON changes. R8 prepares the private
 IPC and SMF state before releasing the peer. Stock's `dsp_open` opens the CPU before its separate
-IPC open. Both use the same startup bits and doorbell protocol. R8 relies on its AP sleep hold
-rather than the stock CP wake vote. It observes and acknowledges sleep requests. Stock's
-`hifi4_sleep_handler` (`0x104c14`) can change RAM sleep state, gate clocks and reset the HiFi4,
-with timer or wake IRQ 7. `hifi4_wakeup_handler` (`0x104acc`) restores the state and can grant
-wake at CMU `+0x194[10]`. That negotiated transition remains future work. The early HiFi4
+IPC open. R8 shares the physical doorbell words and uses validated private rings. D1-S uses the
+retained-sleep exchange below. The early HiFi4
 stores at image `0xe5ba0`, `0xe5ba8`, `0xe5bb0`, `0xe5bc9` target CMU `+0x1b8`, `+0x1bc`,
-`+0x1c0`, `+0x284[11:6]`. Which live R8 DMA channels depend on those fields remains unknown.
+`+0x1c0`, `+0x284[11:6]`. Stock AP startup already writes `0x180c2040`, `0x071a3899`, `0x2d261104`
+and `0x800` under mask `0xfc0` at `0x10195afa–0x10195b20` in both releases. BOOT2 (`0x10045616–32`)
+writes `0x248e2860`, `0x29a279a5`, `0x30b6caea` and `0xc00` under `0xfc0`. R8 inherits those four BOOT2 fields
+until the DSP's stores. Early AP DMA users and live effects remain unknown.
 
 In 1.0.7.22 the traced sequences agree at relocated addresses. Reset set/clear are at
 `0x103ee4`/`0x103f5c`, CPU clear/start at `0x103fbc`/`0x103ff8`, sleep register/deregister at
 `0x106258`/`0x10627c`. The PSC enable/disable entries stay at `0x10195330`/`0x10195400`.
-The PSC init keeps both bank allocations and changes its three software owner-byte fields from
-structure offset `0xe` to `0xf`. The referenced DSP programs are byte-identical across releases.
+PSC init's instructions match in both releases. Its three RAM literals move from `0x20107398/88/90` to
+`0x201073d8/c8/d0`. The apparent byte-store offset change decodes literal-pool data as Thumb instructions.
+Both stock APs shut down unused banks 24–47 in the active and sleep modes (`0x101954f8`, `0x10195502`) and
+apply mode 2 to shared block 0 (`0x1019550e`). The referenced DSP programs are byte-identical across releases.
 See the stock study [Part 11](../../../stock-audio-study/part11-dsp-stop-and-radio.md).
 
 ### The final banks24 step
@@ -998,6 +1913,223 @@ stores and logged five radio snapshots in 10.308 seconds. Suppressing the ACK en
 in part 1 with the request set and no reset or PSC stores.
 The radio-loss boundary, negotiated supervision timeout, HiFi4 progress and sleep state, and
 behavior of AXI release and island isolation remain to be measured on the glasses.
+
+## D1-S retained sleep and wake
+
+Both DSP profiles use the same IRQ handlers. Stock addresses below give AP 1.0.4.12 / 1.0.7.22 in that order.
+IOMUX means local interrupts are masked and AON semaphore 0 is held. Each RMW preserves the unrelated fields.
+
+| Order | Registration and IRQ 78 | Stock instruction or entry | Lock |
+|---:|---|---|---|
+| 1 | At reset clear, acknowledge via `CMU+0x94 = 0x800`. | `0x106122` / `0x106262` | — |
+| 2 | Clear `0x400` at `CMU+0x194`, then release IOMUX with `AON+0x100 = 1`. | `0x1049d8` / `0x104ae0`, `0x114706` / `0x11498a` | IOMUX |
+| 3 | Attach IRQ 78, then write priority byte `0xa0` to `0xe000e44e`, `0x4000` to `0xe000e288`, and `0x4000` to `0xe000e108`. | Attach `0x104a48` / `0x104b50`, stores `0x104a50/58/5c` / `0x104b58/60/64` | — |
+| 4 | Mask IRQ 7 via `0xe000e180 = 0x80`, DSB and ISB. | `0x104908` / `0x104a10` | — |
+| 5 | IRQ 78 checks `AON+0xcc[10]`. A core in reset masks IRQ 78 through `0xe000e188 = 0x4000`, DSB and ISB, and returns. Otherwise check `CMU+0x90[11]` and acknowledge a set bit through `CMU+0x94 = 0x800`. | `0x104c14/26/46` / `0x104d1c/2e/4e` | — |
+| 6 | If `CMU+0x1e0 & 0x900000` is zero, return. With `0x900000`, mask IRQ 78, then read `0x212fffe9` and require bit 7. | `0x104c4e–52` / `0x104d56–5a`, `0x104c7e` / `0x104d86` | — |
+| 7 | For `0x80` and `0x81`, write `AON+0x144 = (old & ~0x07f80000) \| 0x07f8`. Stock next clears banks 32–39 in its sleep bitmap (`0x20107328` / `0x20107368`). Then clear `PSC+0x174[4]` and release IOMUX. The DSP's shared mask is zero. | `0x113d60` / `0x113fe4`, bitmap `0x113df0` / `0x114074`, PSC `0x113de2` / `0x114066`, unlock `0x114706` / `0x11498a` | IOMUX |
+| 8 | Attach IRQ 7, then write priority byte `0xa0` to `0xe000e407`, `0x80` to `0xe000e280`, and `0x80` to `0xe000e100`. | Attach `0x104a74` / `0x104b7c`, stores `0x104a7c/82/86` / `0x104b84/8a/8e` | — |
+
+The prior registration masked and cleared IRQ 78 before attach, used generic priority and enable handling,
+and also cleared IRQ 7 pending when masking it. The dedicated helpers now clear the pending bit after
+attaching and setting priority. The start registers these handlers before CPU release
+(`0x103ea8` / `0x103fb0`). Stock `dsp_open` (`0x1059da14` / `0x104c8c6c`) adds no request or companion
+write. The stock AP zeros all four peer bytes once at initialization (`0x101960c4/c8` in both releases).
+The available BOOT2 images already zero them (`0x10045bd6/da`), which is where R8 gets the initial values.
+
+| Order | IRQ 7, modes 0 and 1 | Stock instruction or entry | Lock |
+|---:|---|---|---|
+| 1 | Read `0x212fffe9`. A zero byte masks 7 and returns. A nonzero byte requires bit 7. | `0x104ad0` / `0x104bd8` | — |
+| 2 | Mask IRQ 7 via `0xe000e180 = 0x80`, DSB and ISB. Re-arm IRQ 78 with the same attach, priority, pending clear and enable as registration. | `0x104908` / `0x104a10`, `0x104b20` / `0x104c28` | — |
+| 3 | Read `v = CMU+0x1e0` once, store `v & ~0x492`, then `v & ~0x20492`. Release IOMUX. | `0x104b28/3c/40` / `0x104c30/44/48`, unlock `0x114706` / `0x11498a` | IOMUX |
+| 4 | Set `CMU+0x194[10]`. The DSP clears the request byte and then the grant after WAITI. | `0x104b98` / `0x104ca0`, DSP `+0xe65af–0xe65e3` | IRQ |
+
+The DSP publishes its four wake masks, request and zero companion before the two sleep-control stores
+(`+0xe6525–0xe6580`, same DSP image in both versions). It then rings IRQ 78 and enters WAITI.
+The mode-0/1 wake path leaves the RAM retention selection programmed. The AP handler returns immediately
+after setting the grant.
+
+| Surrounding operation | Stock finding and R8 behavior |
+|---|---|
+| Stop from retained sleep | Stock `dsp_close` (`0x1059dbb0` / `0x104c8e08`) takes the same path awake or asleep. It forces AXI idle and asserts reset via `0x103df4` / `0x103efc`, then executes the clock and reset stores in the D1-T stop table. It never calls the wake handler. Deregistration masks IRQ 78, masks IRQ 7, zeroes just the request byte, executes a DSB, and clears the grant under IOMUX (`0x10614e–6a` / `0x10628e–aa`). AXI release, doorbell clears and island/bank shutdown follow (`0x103e2c–40` / `0x103f34–48`, `0x10195400` both). There is no software store to `CMU+0x1e0` on this path. R8 follows that reset sequence, detaches both vectors and fences handlers from stop entry. Image 210 on the glasses showed what the field does: `0092f492` asleep, `0002f492` after the reset (the reset drops the status `0x900000` alone), `0092f492` again with the island off. The HiFi4's controls `0x20492` stay set after a stop from sleep, in the stock as in ours. Up to image 210 R8's stop readback required the field clear; that term came from the host model, not from the stock, and failed on the glasses (`stop-readback`). It is removed (D1-B). The host model now behaves as the glasses did. |
+| Start after a stop from sleep | In both stock versions the only stores to the HiFi4's field of `CMU+0x1e0` are the IRQ 7 handler's (`0x104b3c`, `0x104b40` / `0x104c44`, `0x104c48`). The other stores at that offset are APC1's handler (`0x1060ae/b2` in 1.0.7.22, bits `0x924` and `0x40924`) and the AP's own `0x249` (`0x12eddc` in 1.0.7.22). The HiFi4 image holds the address once (literal at file offset `0xe64b8`, the sleep-arm routine): its boot does not clear the field. The stock opens its DSP once per boot from a field of zero (ROMFS `rptun start /dev/rptun/audio`; no `rptun stop` in the image). Where it lets a HiFi4 run again in the same boot, the IRQ 7 handler for a non-retained request (`request & 0x7e`), the two clearing stores precede the reset pulse and the release (`0x104b52–86` / `0x104c56–8e`: `CMU+0x20 \|= 0x0c000000`, `CMU+0x10 = CMU+0x48 = 0x0c000000`, `CMU+0x20 &= ~0x0c000000`, `AON+0xcc = 0x400`). R8 makes the same two stores in the sleep registration of a start, CPU in reset, IOMUX held, only when `0x20492` is set (deviation 5). A first start reads the field clear and stores nothing; its trace equals the stock's. |
+| IPC send while asleep | The stock send publishes the AP-local record and producer cursor, reads back the cursor, executes DSB and rings `CMU+0x90 = 8` (`0x105bdb14` / `0x104e91bc`, store `0x105b2238` / `0x104dd6f8`). The separate panic notification has an explicit delayed wake (`0x12bd7c` / `0x12c474`). Before D1-A, R8 could write the HiFi4 TCM mirror of ring 0 before publishing an ordinary send. D1-A confines outbound messages to ring 1 and AP-local records, then lets IRQ 7 service the wake. A send with ring space completes on publication. |
+| IRQ 79 completion | Stock compares the physical cursors on completion and kicks again if the peer left records unread (`0x105bd43a–54` / `0x104e8ae2–fc`). R8 validates the consumer index and uses its own producer index. A newly published coalesced record already rings the doorbell. Otherwise IRQ 79 repeats the kick if records remain. |
+| Ladder waits | Resource publication at rung 6 follows the launch kick. Rung 8 bind follows the virtqueue doorbell and can wake a parked DSP. Rung 9 readiness and rung 10's observation can also depend on a peer timer or an already queued IPC exchange. The existing 10,010 ms and 1,000 ms waits allow the IRQ handlers to run and retain their peer-error checks. Rung 10 treats no unsolicited message by its deadline as an observation. |
+| SMF waits | Add, Remove, GET/SET, FIFO allocate/free and codec event waits use the same IPC. Add/Remove and allocation replies, GET replies and subsequent device events can depend on a doorbell wake. The 1 s reply and codec waits poll at 5 ms, with 2 ms polls for allocation. Frame waits depend on DSP progress and its own scheduled sources. The exact wake routing and MMIO accessibility during retained sleep still require silicon evidence. |
+
+## HiFi4 memory while the HiFi4 may sleep
+
+In the stock exchange two HiFi4 votes cover accesses from the AP. A physical TX record sets sleep bit 5 in
+the DSP (`+0xe7306–0xe7355`). TX completion clears it after the AP's ACK and drain
+(`+0xe6b68–0xe6bb3`). The DSP separately sets rptun sleep bit 6 on ring-0 TX notify
+(`+0x144d72–0x144da7`, `+0x145a44`). It clears that vote when the AP's return kick arrives and
+`count - uint16(avail.idx - used.idx)` reaches zero (`+0x14545a–0x1454e9`, `+0x145a6c`).
+The stock AP channel config `+0xc=0` means it takes no physical TX busy vote of its own.
+The DSP wake masks include controller enable words and directly mapped Xtensa lines
+(`+0xe6814`, `+0x13cffc–0x13d057`). That includes timer IRQ 70 through the controller,
+even though its mapping table entry is Xtensa line 8.
+
+Stock IRQ 76 enters via `0x105b22a0 / 0x104dd760` and the generic wrapper
+`0x105bdc48 / 0x104e92f0`. The channel handler `0x105bd210 / 0x104e88b8` checks pending and clears the
+data doorbell first (`CMU+0x94 = 0x200` at `0x105b22de / 0x104dd79e`, with readback).
+It loads `a4` on a cache miss, reads the channel geometry and cursor pair, reads the record and invokes the
+rptun callback. It then stores the consumer, rereads the producer and repeats for a newly published record
+(`0x105bd312/314 / 0x104e89ba/bc`). It ACKs only after the last producer read
+(`CMU+0x90 = 1` at `0x105b2264 / 0x104dd724`). Clearing before the final producer read preserves
+a fresh data doorbell if publication races the end of the drain.
+
+R8 keeps the stock IRQ 78/7 exchange. The transport copies each validated RX buffer to AP memory before
+the physical ACK. Returns stay private until they can be published before their ring-0 kick.
+The TCM guard covers the DRAM and IRAM windows in both AP-bus and HiFi4-local forms. ICS and tunnel
+records use the shared aperture, and ring 1 uses AP DTCM.
+
+The guard masks local interrupts, takes AON semaphore 0 at `0x40080100` with a 100 µs bound,
+and requires powered, released and outside stop, `CMU+0x1e0 & 0x920492 == 0` and a zero
+`0x212fffe9` request. The DSP posts the byte before it takes
+the same semaphore for the two sleep-arm stores (`+0xe654b–0xe656f`). While R8 holds the semaphore the DSP
+can post a request and spin awake, but cannot arm sleep. The request byte also covers the
+interval after the wake handler clears the clock controls and before the DSP finishes resume: the DSP zeroes it
+only once it runs again and has seen the doorbell acknowledged (`+0xe6583–0xe65b2`). The wake grant
+`CMU+0x194[10]` is deliberately not a condition. The DSP retires it right after the request byte
+(`+0xe65cd`), and nothing waits for it; if R8's IRQ 7 handler (priority `0xa0`) is preempted between its
+clock-control stores and its grant store, the grant lands after the DSP's clear and stays set, with the DSP
+awake, until the next wake. A guard that tested it would acknowledge that DSP's records unread (host case
+`tcm-grant-late`, and the mutation that puts the test back). R8 executes
+DSB before releasing the semaphore and restoring local interrupts. The section budget is about 100 µs
+with bounded pieces for copies. Callers leave the section before logging, waiting or waking a thread.
+The predicate follows the observed software protocol. Silicon port visibility at that predicate remains unmeasured.
+
+| R8 site | TCM access and refusal behavior |
+|---|---|
+| IRQ 76 | Guard the peer control, list, records, cursor updates and ring-0 used entries, descriptors and payload. Clear and ACK an unread stale or spurious interrupt. |
+| Ring-0 return | Publish only a nonempty private batch, up to eight buffers per section. Complete the stores before the kick. A refusal retries next tick and latches `tcm-asleep` after 2 s. |
+| Ring-1 send and IRQ 79 | AP DTCM, shared configuration and MMIO. The ordinary doorbell is a wake source. |
+| Launch | Release and delay, then guard the `a0` store and read-back, followed by DA publication, ring clears and the ring-0 seed. Clear ring 0 and its pool in up to 512-byte pieces. Each refused section gets three attempts spaced by 1 ms. |
+| Stop | Gate IRQ and worker activity, leave both pointer words alone, then idle, reset and isolate. The HiFi4 boot rewrites `a4` and the AP republishes `a0` during the next launch. |
+| Recorder FIFO and direct payload | Log the reported address, size and memory kind from the pointer. Guard the FIFO metadata, cursor stores and TCM payload in pieces of up to 512 bytes. A refusal yields no data in that poll. |
+| Dumps and probes | Read up to 32 bytes per guarded dump line. Emit `unavailable=asleep` for a refused line and `asleep` for a refused control or DRAM probe. |
+
+## Known deviations from the stock (HiFi4 path)
+
+The first four rows describe the D1-S policy. Rows 5 and 6 follow from image 210, rows 7 to 14 from the capture audit after image 211 (part 16), rows 15 to 17 from image 212 (parts 17 and 18), row 18 from image 213 (part 19), rows 19 to 22 and the changes to 15 to 18 from the second look before image 214 (part 20). Rows 23 to 27 belong to the serve step of image 215, rows 28 and 29 to image 216, rows 30 to 32 to image 217. Audit rows follow in the order of Tables A and B.
+Stock addresses are AP 1.0.4.12 / 1.0.7.22. A single address marked “both” is common to both.
+
+| What | Stock (both versions) | Ours | Why | Cost or risk |
+|---|---|---|---|---|
+| 1. AP deep-sleep vote | CP vote 1 drops on sleep and returns on wake (`0x1049e4/0x104aec`, `0x104a9c/0x104ba4`). AP LPU selects peer modes, then reports the reached mode (`0x12e588/0x12ece4`, `0x12e2dc/0x12ea38`). | `SLEEP_DSP` stays held through retained sleep and wake. | Main-line peer-aware LPU admission and companion reporting are open. | Higher AP idle power. Joint sleep states are excluded while the DSP is up. |
+| 2. Mode 4 and other non-retained requests | Gates/reset, PSC auto power-down and a four-tick wake callback, then restart on wake (`0x104cd2/0x104dda`, `0x12d94c/0x12e0a8`, `0x104a98/0x104ba0`). | Retain the fixed banks, mask both lines and hand `sleep-mode` to the worker for full stop. Next demand can start after a verified stop. | The verified idle caller requests modes 0 and 1. The full stop already owns isolation, reset and reinitialization. | Loses the live peer session and adds the full startup cost on demand. |
+| 3. IRQ IOMUX arbitration | Spins with interrupts masked (`0x114330/0x1145b4`). | Bounded at 1 ms by the 6 MHz counter, with the slow counter (18 ticks of 16,384 Hz) as a second deadline. Up to image 212 the second bound was a count of 6000 reads, which ends sooner at a higher core clock; from 213 it is time. `sleep-lock` or `wake-lock` masks the relevant lines and hands off to the worker. | Bound the ISR even if the peer holds the semaphore. | A prolonged lock hold can stop the peer. The bound needs one of the two counters running and MMIO completing. |
+| 4. Malformed status or request | Asserts on a partial sleep status or invalid request flag (`0x104c14/0x104d1c`, `0x104acc/0x104bd4`). | Latches `sleep-status`, `sleep-request` or `wake-request` and lets the worker attempt a stop. | Keep the AP running and record the fault. | Peer service ends. A failed hardware stop can block codec reuse. |
+| 5. HiFi4 sleep field before a second start | One open per boot from a field of zero. The stop stores nothing in `CMU+0x1e0`. A HiFi4 that runs again in the same boot gets `v & ~0x492`, then `v & ~0x20492` before its reset and release, in the IRQ 7 handler (`0x104b3c–86/0x104c44–8e`). | The same two stores from one read in the sleep registration of a start, under IOMUX with the CPU in reset, only when `0x20492` is set. | R8 starts again after a stop: mode 4 (deviation 2), a link error, the idle stop (deviation 6), a trial's second ladder. Image 210 showed that the field survives the stop; without the clear the guard of D1-A refuses the launch. | None for a first start (no store). A second start in one boot has not run on the glasses before image 211. |
+| 6. Stop when idle, start on demand | The DSP starts at boot and stays up; the HiFi4 sleeps by itself between uses (retained sleep, seen on the glasses in image 210). | Boot qualification stops it after 1 s. The service stops it `DSP_HOLD_SECONDS` (5 s) after the last close and starts it at the next open (`--dsp-hold -1` keeps it up). | My design of D3. It is not derived from the stock and no stock behaviour needs it. | Every use after an idle period pays a full start, and each one is a restart from sleep. To be taken out of the product path before a `--dsp` image is proposed: one start, then keep, as the stock. The trial image's steps do not use it. |
+| 7. Waits before the licence exchange | The source Add is sent and the challenge Get follows at once; neither the Add answer nor the Device start is awaited (part 16 §4; Start `0x108ad708 / 0x1095dab8`). | Up to 1 s for `0x091`, then up to 1 s for the codec to run. | Each failure has its own rung. | Both passed on the glasses in image 211 (253 ms). A slower start would end here where the stock goes on. |
+| 8. First-frame limit, frame watchdog | No fatal limit: the 500 ms media wait is logged and the reader sleeps on an empty FIFO (`0x10561ea4 / 0x1048ce74`, `0x10562e1c / 0x1048ddec`). | 3 s for the first frame; later 500 ms without a frame ends the capture (service: Alone). | A trial step needs an end; the service must notice a dead stream. | Ours, not the stock's. Not yet seen on the glasses. |
+| 9. Notify subtype 3 | `StreamClient::Notify` `0x1056e53c / 0x1049950c` calls `StopWithSeqNO` `0x1056e4c8 / 0x10499498` on a matching sequence and the callbacks for every subtype. | Logged as `D2 event`, no stop. | No producer of subtype 3 was found for a continuous mode-4 capture. | A stream that the HiFi4 ends by itself is noticed only by the watchdog. |
+| 10. Local sink graph | A CPU-1 Add for `0x12` with a `src-shm` reader; the start waits for both Add answers (`0x108ab53c / 0x1095b384`, `0x1056ebcc / 0x10499b9c`); the local close sends the Free. | The AP reads the FIFO itself: one Add answer, allocation from our own open, Free after the sink Remove. | R8 has no SMF graph on the AP. | The order of allocation, remote Add and Free differs from the stock's. |
+| 11. Job, hooks, config service | `StreamClient::Job` `0x1056f894 / 0x1049a864`; hook client and server `0x1055fdf4 / 0x1048adc4`, `0x10560410 / 0x1048b3e0`; `MsgClient::Process` `0x10561a3c / 0x1048ca0c`. | Job taken and logged; `0x031/0x033` taken; hook and config requests are logged as unknown and dropped. | None is needed for a mode-4 capture by the stock's code. | A HiFi4 that asks for a hook gets no answer. |
+| 12. Stricter receive and FIFO checks | The stock trusts lengths, echoed pointers and FIFO metadata (part 16 §5). | Exact lengths, echoes, address windows and extents are checked; a refusal ends the capture with a line that says what was seen. | They keep the AP from reading or writing a wrong address. | A real layout that differs from the read one ends a capture until it is read from that line. |
+| 13. Waits in the stop | Removes and Free are sent without waiting (`0x1056ec98 / 0x10499c68`). | Each Remove answer and the codec stop are awaited (1 s each). | The DSP is stopped or reused only after a verified capture stop. | A missing answer makes the stop fail where the stock goes on. |
+| 14. Licence event | 1.0.7.22 records local event `0x1812` on a nonzero status (`0x10515b38`). | One log line. | R8 has no event log. | None on the wire. |
+| 15. A refused clock request | The stock's request cannot fail: `hal_sysfreq_req` `0x114744 / 0x1149c8` returns 0 even when its PLL poll expires, and has no check of the rail (part 18 §1). | The frequency service refuses when the rail, the PLL words, the PLL lock or a readback does not qualify; the level stays where it was. From 214 the request that can be refused is the hold before a start (deviation 19): the start ends before rung 1, nothing of the HiFi4 touched (service: Alone). Under the hold the recorder's request is a tie and changes nothing. | No core is run at the high clock on a supply that was not verified. The source of the check is a reading on the glasses at that moment, not the host model. | Where the stock goes on, ours reports and stops. A qualification that is too strict costs the DSP path until it is read from the log. |
+| 16. When the clock request is given back | With the stop, after its Removes are sent, without waiting (`0x108ab9e6–ea / 0x1095b866–6a`). | After the Remove answers and the codec stop (deviation 13); after a failed start or stop, when the DSP is released. | One owner of the request through the whole teardown. | The recorder's vote is held some hundred milliseconds longer, and until the DSP stop after a failed capture stop. From 214 it decides no level: the hold does (deviation 19). |
+| 17. `"sysfreq":0` on the trial's capture and ladder commands | — | Trial builds only. On a capture: no request and no release for that command. On a ladder (from 214): that start takes no hold, and a capture after it is skipped too. | An A/B of the pace on the glasses in one flash: the low arm is in the stream before any switch. | None outside a trial image; every other start takes the hold. |
+| 18. The digital buck stays at BOOT2's setting | The AP applies its own target after BOOT2: buck active `0x75` at row 4 (`pmu_dig_set_volt` `0x10f01c / 0x10f184`; no floor in the AP's last step, `0x1139d4 / 0x113c58`). | PMU `0x46 = 0x4c84`, `0x74[7:0] = 0x84` as BOOT2 leaves them (its floor for type 6); the other rail fields equal the stock's row 4. Nothing of ours writes the rail. | A rail change belongs to a boot-time item of the main line, not to a capture. | The buck sits above the stock's row 4, the row its live vote word `0x01000810` selects at every level: some efficiency lost. Only row 2 (`0x91`) is above `0x84`, and none of its votes is in the live word. The stock's own PMU words are calculated (and reproduced by running its step in Unicorn), not yet measured. |
+| 19. Who holds the level while the HiFi4 runs | Users `0x0f` (DVFS), `0x14`, `0x1a`, `0x2a` stand at `0x13` in every live sample of 1.0.4.12 (folded, idle, stream, after); the AP starts the HiFi4 at that level and the recorder's request is a tie (`0x1147bc / 0x114a40`). How the stock's level moves while it idles awake was not sampled. | R8's AP idles at BOOT2's `0x0b`. A vote of ours (`SYSFREQ_USER_DSP`, `0x3e`) takes `0x13` first in every start and gives it back after stop part 6 has read back good. | The HiFi4 must run at the stock's level from its first instruction and never see the selector move. Raising R8's idle level is a later item of the main line. | Two mux switches for every start and stop (with deviation 6, for every use after an idle period). The AP at 192 MHz while the DSP is up. AP deep sleep is excluded meanwhile, as under deviation 1. |
+| 20. The recorder's vote only under the hold | Always asked (`0x108ab59a / 0x1095b3f4`). | Skipped, with its line, when the hold is not in force (the trial's low arm). | A request without the hold would be an edge under a running HiFi4, which the stock never makes. | None in a product image: every start takes the hold or ends. |
+| 21. A failed stop keeps the level | The stock does not stop its HiFi4 in ordinary life (deviation 6), so it has no such case. | After a stop that ends with a fault, or a lowering that fails, the hold stays until the next boot. | The level is never lowered under a HiFi4 that may still run. | `0x13` and no AP deep sleep until a reboot, after a fault that already ends the DSP path. |
+| 22. A pause before the switch, trial builds only | — | 300 ms between the hold's request line and the request. | The line must be out over the link before the switch, so that a freeze at the switch can be told from a refusal. | None outside a trial image. |
+| 23. The phone's stream from the HiFi4 as a trial step | The AP's reader takes the recorder's FIFO for as long as the app's stream is open (the reader of row 8, `0x10561ea4 / 0x1048ce74`, `0x10562e1c / 0x1048ddec`). | Trial builds only: the step `serve` holds a graph for a window of at most 120 s (from image 217 the graph the phone's open asks for: row 30), a queue of 8 packets (24 with two channels from image 216, 12 or 8 at the longer packets of image 217: 480 ms of sound every way) stands between the trial worker and the stream thread, and at the window's end the graph is removed and Alone takes a stream that is still open. | In a trial image every HiFi4 operation is a step that the stream shows; the service build's on-demand path is a later image. | None in a product image. In the trial the phone's stream changes its source at the window's end. |
+| 24. No Alone after an unverified removal | The stock has one owner of the codec and removes its streams without waiting (row 13). | A failed Remove sets a latch; Alone and every later capture or serve are refused until the `stop` step has verified the HiFi4's stop. A plain phone open then gets no event (as in firmware 107). | Two owners of the codec must never overlap. Our own design, shown in the host model only. | The phone has no microphone until the stop. It cannot end a HiFi4 sequence: it only refuses the phone. |
+| 25. Bounds on the stream thread's waits | — (one thread model does not exist in the stock in this form). | 7 s for a step to end before an open is refused, 1 s for the announcing line, the window's seconds plus 10 s for an attached reader. | A stuck trial worker must not take the microphone thread with it. Our own design, host model only. | An open inside a removal that takes longer than 7 s is refused and logged; the HiFi4 sequence goes on. |
+| 26. A pause inside the serve window | The 500 ms media wait is logged and the reader goes on (as row 8). | The same: counted (`waits`), the first 8 logged, the window goes on. The capture step keeps row 8's fatal limit. | A limit of ours must not cut a listening window the glasses have not shown yet. | A HiFi4 that stops sending keeps the window open to its time end. |
+| 27. Pickup and levels while serving | The stock sets the pickup mode on the running two-channel graph (modes 2 and 3 of stream `0x1c`). | 215 one channel, 216 two channels in the mode the step was started with, 217 the kind, mode and rate the phone's open asks for (set at the start made for that open): a pickup change on the running graph is ignored with a line while the packets' field 6 follows the request, no levels of our own. | One theme per image; the Mode Set on a running graph is a later image. | The phone's pickup setting has no effect during the window, and a change asked on a running stream is labelled as done though it is not. |
+| 28. Frame content in a two-channel serve window | The stock trusts the frame (row 12). | In a two-channel serve window a frame inside the FIFO of another size is counted and dropped, and one of the right size with another Opus header is counted and, from image 217, handed on to the phone (until 216 dropped as well); the window goes on; the address checks stay fatal, and an odd frame outside the FIFO is refused. Elsewhere row 12 holds. | Our reader has not met the stereo recorder's descriptors; a check of ours must not end a first listening window on its first frame. | A size that differs gives a silent window and the sizes in the log; a header that differs reaches the phone's decoder, with the TOC (and the count byte of a code-3 packet) in the log. |
+| 29. Mode Set at every two-channel start | The setter sends nothing for an unchanged mode (`0x10555d44`: "mode is same"); a second recording in the same mode gets the mode from the shared byte alone. | `source_start` forgets the mode at each start, so every two-channel start sends the Set before its Add. | Written so with the service half; the first two-channel start after a boot, which is what a trial runs, is the stock's exchange; in 217 every two-channel start follows a one-channel start (mode 4) or asks for another pickup, which is a change of mode for the stock's setter too. Left as it is in 216 to keep the `--dsp` image's bytes. | A repeated Set of the same value: none known. |
+| 30. A change of graph waits for the verified stop | The stock AP (1.0.4.12; not re-read in 1.0.7.22) runs one recording at a time and does not wait: a two-channel close only queues a message for its record thread, a one-channel open runs at once, and when the old recording still runs the new start fails (`smf_media_graph_start`, `0x108accd4`), the call still answers 0 and the stream stays mute until a close and a new open (lens-native `firmware/docs/MIC-MODES.md` §12.12, seen on the bench). | Trial builds, from image 217: a phone open that asks for another graph than the one in force (the other kind, or another pickup with two channels) makes the trial worker remove the running graph with the verification of row 24, start the asked one and take its first frame; then the open attaches. `why=channels` is gone. | The app opens one channel at connect and two channels only for a recording; a window fixed to one kind ended on the first open (image 216). Two graphs must never overlap, and a stream must never stay mute: the app refuses further opens after about 23 s without packets. | No sound for the time of a switch (a start and a stop took 208 ms together in 216's log; a switch itself has run in the host model only). The mode is set as at every start (row 29). |
+| 31. The open waits for the switch | — (the stock's open does not wait: row 30). | The stream thread waits inside the open for at most 4 s. After that the open takes the way to Alone, which cancels the worker's waits and ends the window (`why=phone`); a switch the worker is still in stays the worker's until it ends, and no open attaches meanwhile. | A stuck trial worker must not take the microphone thread with it (as row 25), and an open must never attach to a graph that is being replaced. Our own design, host model only. | A switch that takes longer than 4 s ends the listening window; the phone still gets its stream, from Alone. |
+| 32. The app's rate on the HiFi4 path | The stock's own recorder always uses its stereo preset (`br=#96000,dms=#200`, 50 packets a second). The rate is ours: revisions 107 to 111 (our module on the stock firmware) add the recorder with `br=#48000,dms=#400` or `br=#32000,dms=#600` when the app asks rate 1 or 2, the HiFi4 program being the stock's. | Trial builds from image 217 do the same in the serve window and answer OPTIONS with the rate in force. The non-trial `--dsp` build still adds the preset and answers rate 0 whatever is asked. | The app asks rate 2 because 50 packets a second did not fit the stock-based link; R8's link has carried 16.7 a second for minutes and 50 for no longer than a second. The product path follows once the glasses have shown rate 2 on R8. | Trial: a two-channel recorder with values the stock AP never sends, shown on these glasses by revisions 107 to 111 only. Product path: three times the packets the app asked for, on a link not shown to carry them. |
+| A. Early supply, clocks, PSRAM | `0x10196384` and `0x1019069c` both, PSRAM init `0x10ada8/0x10af10`. | Inherit BOOT2 and use R8's analog/PSRAM policy on configured paths. | AP bring-up owns global rails and clocks. | DSP release operating point and rail margin remain unknown. |
+| A. System CMU and LPU startup | `0x10195b40`, `0x10195b68–70` and `0x101959f4` both. | R8 startup inherits much of BOOT2's state. Early DSP DMA selectors are main line, asked. | AP initialization is outside this DSP change. | Early DMA routing and LPU state can differ. |
+| A. Main-module sleep defaults and TCM decode | `0x10195dd0`, `0x10195818` and `0x10195878` both. BOOT2 `0x1004591e–54`. | Inherit the matching selectors from the checked BOOT2 handoff. | BOOT2 supplies the TCM decode. | An alternate warm handoff may deliver different state. |
+| A. Shared-RAM ownership and boot clear | `0x10195d70/dbc/dc6/d30` both, BOOT2 `0x10045848/888/8d4/8e2`. | Inherit block 0 ownership and its clear. BT/BTH handle their own fields. | The HiFi4 shared sleep mask is zero. | Exact radio, tunnel and ICS block boundaries are unknown. |
+| A. PSC defaults and unused bank shutdown | `0x101954a0`, `0x101954f8`, `0x10195502` and `0x1019550e–32` both. BOOT2 `0x100450f0` and `0x10045060`. | AP-wide shutdown of unused banks and shared block 0 mode 2 are main line, asked. | AP startup owns the other banks and shared-block policy. | Unused banks keep loader settings. Current draw and shared visibility are unresolved. |
+| A. Initialize AP, APC1 and HiFi4 retention policy | `0x101960a6`, `0x1019563a/628`, `0x101955c0/5f4/590` both. | D1-S adds the HiFi4 group-4 retention stores. Global bitmap and APC1 policy stay open. | R8 updates only its assigned group. | Other groups rely on their owners and inherited settings. |
+| A. AP wake vector for LPU power-down | `0x101960a4`, `0x10196090` and `0x101900d0` both, restore `0x12f59c/0x12fcf4`. | Standard AP vectors. | R8 does not implement AP LPU power-down return. | AP mode-4 restoration is unavailable. |
+| A. Boot zero of sleep mailboxes | `0x101960c4/c8` both, BOOT2 `0x10045bd6/da`. | Inherit BOOT2's zeroing. D1-S fixes stop to zero the DSP request. | Stock open itself makes no mailbox writes. | Alternate handoff could leave stale bytes. |
+| A. Boot registration and when the peer starts | `0x10879480/0x10925628` → `0x12bfcc/0x12c6c4`, ROMFS `+0x3217fc/+0x2aeeb8`, SMF restart `0x1054ecb0/0x10479c7c`. | Boot qualification plus demand start. BTH has a separate rendezvous. | R8 qualifies the DSP before serving live capture. | First start and restart depend on the local ladder. |
+| A. Stage DSP libraries | `0x108dcf14/0x10996064`, reader `0x108dcdf0/0x10995f40`. | Embed checked DLLs, stage before release and zero gaps. | Avoid writing NAND and verify staging. | Mixed-library behavior outside supported requests is unknown. |
+| A. Open guard, image copy and checks | `0x1059da14/0x104c8c6c` and `0x11453c/0x1147c0`. | 0x1f0000 NOR bytes, zero tail, write-through plus DSB, uncached CRC and boundary guards. | Limit reads to the NOR decode and verify the copy. | Stock tail bytes and their DSP consumers are unknown. |
+| A. Open system and DSP RAM banks | `0x10195330` both, `0x113b6c/0x113df0`, `0x113cec/0x113f70`, `0x1140d8/0x11435c`. | Same group-4 stores, bounded lock and no global bitmap. | Keep other bank owners' live fields intact. | Whole-system recomputation can differ when another peer transitions. |
+| A. Open PSC island | `0x10195330` both, delay `0x114918/0x114b9c`. | Same stores and 16-tick wait, with a 2 ms ceiling. | Bound startup when the slow tick fails. | An absent or delayed tick can refuse release. |
+| A. Register IRQ 78 and mask IRQ 7 | `0x106118/0x106258`, `0x104a40/0x104b48`, `0x104904/0x104a0c`. | D1-S removes the extra NVIC clears and matches the attach, byte priority, clear and enable order. The start IOMUX acquire remains bounded. | Match the stock line sequence and bound startup. | Lock failure can refuse release. |
+| A. CP and in-flight TX votes | `0x104a9c/0x104ba4`, `0x1049e4/0x104aec`, `0x105bd1dc/0x104e8884`. | Blanket AP hold per deviation 1. DSP IPC user 5 is inactive in both. | Shared AP deep-sleep admission is open. | Higher idle power. |
+| A. CPU vector, reset and release | `0x103eb4/0x103fbc`, `0x103ef0/0x103ff8`, delay `0x1057b214/0x104a648c`. | Same stores, added reset polarity readbacks and local timed sleep. | Verify subsequent reset when the readback has meaning. | Scheduling delay and silicon readback semantics can differ. |
+| A. Watchdog IRQ 12 attach and open state | `0x1059db20–3e/0x104c8d78–96`. | Clear pending before final CPU start stores and record released state locally. | Existing release and watchdog bookkeeping. | Slightly different early watchdog window. |
+| A. Open physical IPC, IRQ 76/79 | Open writes and reads back `a0` (`0x105bd7a4` and `0x105bd8d2` / `0x104e8e4c` and `0x104e8f7a`). First RX lookup dereferences `a4` (`0x105bd280 / 0x104e8928`). | Prepare local SMF and slot before release. Open uses private controls and a different attach order. D1-A guards the `a0` store and read-back. | The AP validates and mirrors the wire rings. | Ordering can matter if the peer rings during publication. |
+| A. Attach inventory | Stock channel-0 descriptor `0x18299620/0x181de308`, IPC wrapper via `0x12ff38/0x133688`. IRQ 7 arm `0x104a6c/0x104b74` and mode-4 timer `0x104a98/0x104ba0`. | D1-S adds IRQ 7. Mode-4 timer is covered by deviation 2. | Only channel 0 and retained DSP modes are implemented. | No in-place mode-4 restart. |
+| A. Publish and validate resource table | `0x12bfcc/0x12c6c4`, `0x10549054/0x1047400c`, `0x105494a0/0x10474458`. | Validate windows and geometry, own private rings, use immediate first check and omit stock trace mapping. | Keep unvalidated peer records out of OpenAMP. | Can reject otherwise usable geometry and owns mirrored-ring progress. |
+| A. Initial kick and ordinary wire TX | `0x12beb4/0x12c5ac`, `0x105bdb14/0x104e91bc`, `0x10548f9e/0x10473f56`. | Own producer index, private staging and coalesced kicks for full-ring backpressure. | Bound the AP work and keep queue indexing private. | A coalesced kick can delay virtqueue progress. |
+| A. IRQ 76 RX | `0x105bdc48/0x104e92f0` and `0x105bd210/0x104e88b8`. | SAME order. Clear data first, validate and drain, reread the producer, then ACK. | The physical TX vote protects accesses through the ACK. | Local copies and short guards add IRQ work. |
+| HiFi4 TCM guard | Ordinary stock TCM sites use the transport's votes and ordering. | EXTRA. AON semaphore 0 and the sleep-state predicate protect every R8 TCM access. | The 208 and 209 failures required the owner's key reset. A software deadline cannot recover a stalled load. | Sections of up to about 100 µs mask AP IRQs. The HiFi4 spins if it needs the semaphore meanwhile. A refused RX is acknowledged unread. |
+| Ring-0 return bound | The DSP's outstanding rptun credit holds its vote through the return kick. | Retry refusals each tick. After 2 s, latch `tcm-asleep` and let the audio service stop the DSP and fall back to Alone. | Preserve locally queued credits while the peer can still resume. | Persistent refusal ends the DSP session. |
+| Ring-0 return timing | LIKELY: the stock's rptun thread returns a received buffer to ring 0 and kicks in the same pass, as the OpenAMP receive path it is built on does (`rpmsg_virtio_return_buffer`, then `virtqueue_kick`); the AP's kick store is `0x12beb4/0x12c5ac`. Not re-read instruction by instruction in the stock image. | R8 queues the return privately and publishes it from the 1 ms tick once the rptun thread rests (up to eight buffers per guarded section), then kicks. | One place writes ring 0, always with a buffer to return and inside a guarded section. | A return reaches the DSP 1 to 2 ms later; the DSP stays awake for that long (its rptun vote). |
+| A. IRQ 79 TX completion | `0x105bd378/0x104e8a20`, repeat rule `0x105bd43a–54/0x104e8ae2–fc`. | D1-S removes the missing repeat kick, using validated cursors. Coalescing, the private producer and link-error handling stay. | Recover partial drains while keeping cursor validation. | No host partial-ACK stall. Live race timing remains unmeasured. |
+| A. DSP early DMA selectors | `0x10195aac` both and DSP `+0xe5ba0/ba8/bb0/bc9`. | AP seed main line, asked. | AP startup owns the four selectors. | BOOT2 routing persists until DSP convergence. |
+| A. SMF name service and private messages | `0x1054f804/0x1047a7d0`, `0x1054f394/0x1047a360`, `0x1054f5e4/0x1047a5b0` and `0x1054f668/0x1047a634`. | Validate the ICS pointer and bind the supported peer. Peer brokerage and disconnect are absent. | Current service scope is capture. | Cross-core graph dependencies remain unverified. |
+| A. ICS publish and wait | `0x1054dbd0/0x10478b88`, `0x1056b708/0x104966d8`, `0x1054dd30/0x10478ce8`. | Publish the AP subset and require bind and CPU 4 ready within their bounds. | Qualification treats missing readiness as a failure. | A readiness difference can refuse start, and an unretired bus load can block a software deadline. |
+| A. Capture performance vote | `0x108ab53c/0x1095b384`; request `hal_sysfreq_req(0x1d, 0x13)` at `0x108ab59a–9e / 0x1095b3f4–f8`, release `0x108ab9e6–ea / 0x1095b866–6a`, rollback `0x108ab5ea–ee / 0x1095b45a–5e`. | From 213: asked before the source Add and given back after the stop, through the main line's `bsp/sysfreq.c` (section D2-D, deviations 15 to 17). Up to 212 it was never asked. From 214 the level is taken before the HiFi4 starts (deviations 19 to 21) and this request is the stock's tie. | — | Up to 2026-12-11 this row said "less AP timing margin at lower frequency". That was wrong: the HiFi4 and the second M55 decode the same selector `CMU+0x60`, and the capture of image 212 ran at 52 to 54 % of real time. |
+| A. Source Add and codec owner | `0x108ac0a8/0x1095c014`, `0x1056f8a8/0x1049a878`, owner wait `0x1054e594/0x10479560`. | Open, List C 7. Local codec ownership and a wait order for 1c/1d. | Retain current codec interlock and supported source scope. | Shared codec readiness or unsupported source configuration can prevent capture. |
+| A. Authorize processed source | `0x106111e8/0x10555e78`, `0x10611258/0x10555ee4`, `0x10550ac8/0x1047ba94`, `0x10550b9c/0x1047bb68`. | Same exchange for 1c/1d, with strict correlation, result checks and zero-fill. | Accept only the supported response. | Accepted stock status, padding or source modes can differ. |
+| A. Recorder, allocation and FIFO drain | `0x108ab53c/0x1095b384`, `0x10562b80/0x1048db50`, `0x10561fac/0x1048cf7c`, `0x108ac5a8/0x1095c504`. | AP-owned checked FIFO setup and direct delivery. | Keep the FIFO inside validated windows and use local delivery. | Burst latency, live headed Opus details and failure outcomes can differ. |
+| A. Pickup, competing media and BTH requests | `0x1061111c/0x10555d44`, `0x108dd5ec/0x1088b368`, `0x108ae31c/0x1095e814`, `0x108ae4ec/0x1095e9e0`. | One local capture delivery and separately scoped BTH service. | Product focus and HiFi4 Ready wake graphs are outside D1-S. | Stock media coexistence is unavailable. |
+| A. Other SMF graphs | `0x1056e864/0x10499834`, `0x1056ec98/0x10499c68`, `0x108aa6b8/0x1095ad60`, `0x108ae0cc/0x1095e57c`. | Capture subset only. | Other playback, bridge and call graphs are outside current scope. | Those routes cannot open through this service. |
+| A. Other peer control and notifications | `0x1056d7f4/0x104987c4`, `0x1056e53c/0x1049950c`, `0x108ad7c4/0x1095dbe8`, `0x10560cd4/0x1048bca4`. | Serve capture traffic and reject unsupported requests. | Limit the accepted control surface to known graphs. | Untraced requests could affect a real session. |
+| A. SMF background traffic | `0x10560ba4/0x1048bb74`, `0x10560998/0x1048b968`, `0x1056beac/0x10496e7c`. | One RTC publication, no BGNotify, and a private ring return timer. | Scope to capture and account for returned private buffers. | Timer or worker latency can delay offers. A required heartbeat is unproven. |
+| A. IRQ 78 admission | `0x104c14/0x104d1c`. | D1-S removes ACK-only behavior. Deviations 1, 3 and 4 cover the vote, lock and faults. | Match reset, pending, status and request validation while keeping AP service bounded. | Faults stop the peer, and silicon wake timing is unverified. |
+| A. IRQ 78 retained modes | `0x105b2024/0x104dd4e4` and `0x104a6c/0x104b74`. | D1-S adds RAM retention and IRQ 7 arming. A global sleep bitmap is still absent. | The AP programs the DSP's one owned group directly. | Other groups keep their live policy. |
+| A. IRQ 78 power-down branch | `0x105b1fc4/0x104dd484`, `0x104cd2/0x104dda`, `0x12d94c/0x12e0a8`. | Worker stops and later demand restarts, per deviation 2. | Bound and reuse the verified close path. | In-place mode-4 resume is unavailable. |
+| A. IRQ 59 timer expiry | `0x105c16e4/0x104ecd8c`, `0x109ca0/0x109e08`, `0x105c1550/0x104ecbf8`, `0x104a98/0x104ba0`. | No mode-4 timer under deviation 2. | The full close uses the ordinary restart path. | Four-tick in-place wake is unavailable. |
+| A. IRQ 7 wake | `0x104acc/0x104bd4` and mode-4 restore helper `0x105b2014/0x104dd4d4`. | D1-S adds the retained path. Deviations 1–4 cover policy and fault handling. | Resume state-preserving modes and keep the worker responsible for teardown. | Actual IRQ routing and first wake source remain unverified on silicon. |
+| A. DSP WAITI return | DSP `+0xe6525–e6580` and `+0xe6583–e65e3`, identical image. | D1-S provides IRQ 78 ACK and IRQ 7 grant. The host models their hardware effects. | Let the installed DSP complete its own return. | The model cannot establish silicon isolation or ACK timing. |
+| A. AP idle and bare WFI | `0x105daf0c/0x105069b8`, `0x12eb38/0x12f294`, `0x12f05c–62/0x12f7b8–be`. | Local idle admission and trial no-WFI control. | AP startup and policy are outside D1-S. | Idle admission differs. The 208 failure cause is unknown. |
+| A. AP admitted LPU and wake masks | `0x12e588/0x12ece4`, AP banks `0x12db0c/0x12e268`, mode 4 `0x12e324/0x12ea80`. | Deviation 1. No peer-mode selection during the DSP hold. | Peer-aware AP sleep is a main-line change. | Higher idle power and no stock joint-mode coverage. |
+| A. AP LPU companion report | `0x12e2dc/0x12ea38`, DSP companion store `0x12e318/0x12ea74`. | Deviation 1. D1-S also removes the AP stop-time companion clear. | No DSP-live AP LPU transition to report. | Any other DSP observer of the companion remains unverified. |
+| A. AP LPU notifications and watchdog gating | `0x12eb38/0x12f294`, `0x12ef24/0x12f680`, `0x12f012/0x12f76e`, `0x103f9a/0x1040a2`. | Local watchdog and PM policy. No DSP IPC PM hook in either checked path. | AP sleep implementation owns watchdog clock policy. | Counts and reset behavior can differ in LPU. |
+| A. AP watchdog initialization and feed | `0x105db4d0/0x10506f7c`, `0x108ba834/0x10969a40` and `0x105c1464/0x104ecb0c`. | Boot entry arms an 8 s default timeout and feeds on a worker quorum. | Local boot and timeout reporting policy. | Different expiry timing and reset behavior. |
+| A. IRQ 12 HiFi4 watchdog | `0x1059d9e4/0x104c8c3c`. | Mask, clear and latch error, then the service may stop the DSP. | Preserve the AP and protect the codec. | Stop may fail against a crashed peer. |
+| A. IPC crash/panic | `0x12bf7c–a2/0x12c674–9a` and `0x12aec6/0x12b5be`. | Latch peer error, mask IPC and attempt isolation. | Local fallback protects AP operation. | Faulted AXI or semaphore can trap an incomplete stop. |
+| A. AP outbound panic | `0x12bd7c/0x12c474` and explicit wake `0x106184/0x1062c4`. | Local boot panic path. | Panic propagation is outside ordinary IPC and D1-S. | DSP state across AP panic or reboot is unknown. |
+| A. Stream removal and PowerOff | `0x108acf84/0x1095cf60`, `0x1056ec98/0x10499c68`, `0x10560c60/0x1048bc30`, `0x10560b24/0x1048baf4`. | Recorder Remove, FIFO free, source Remove and codec stop plus local idle hold. | The local service owns its graph lifetime. | Stop time and interleaving with DSP and radio can differ. |
+| A. Rptun close and endpoints | `0x12ac5e/0x12b356`, `0x10878032/0x109241da`, `0x12be04/0x12c4fc`, `0x105bd94c/0x104e8ff4`. | SAME handling of both TCM pointer words. R8 masks earlier, clears local pending, detaches the watchdog, fences the worker and retires private IDs. | Prevent old OpenAMP work from accessing released state. | A fence timeout disables restart. |
+| A. Shutdown, reboot and abrupt exit | `0x108c53e4/0x109751d8` and `0x105c1d50/0x104ed3f8`. | Local AP reset path. | Boot recovery owns AP-wide reset. | Peer state after interrupted stop remains unverified. |
+| A. Close AXI quiesce | `0x1059dbb0/0x104c8e08`, `0x103ae8/0x103bf0` and `0x103ddc/0x103ee4`. | Open, List C 6. Poll with existing bounds, stop at a fault and keep the AP alive. | Report incomplete shutdown and retain the codec interlock. | AXI force can remain set while the peer is powered. |
+| A. Close reset and sleep deregistration | `0x103ddc/0x103ee4` and `0x10613c/0x10627c`. | D1-S removes pending clears, the DSP-bank guard and the extra companion clear. R8 detaches both vectors and fences running handlers. | Match mailbox stores and own teardown during an IRQ race. | Stop-time wake is suppressed and next attach clears stale NVIC pending. |
+| A. Close AXI auto, doorbells and PSC | `0x103b68/0x103c70`, `0x103dd8/0x103ee0` and `0x10195400` both. | Same ordered group-4 MMIO subset, bounded waits and local fault policy. | Preserve other groups and bound teardown. | Interrupted stop and global bitmap state can differ. |
+| A. Shared record clear, stop verification and restart | `0x12be04/0x12c4fc` and `0x12b574/0x12bc6c`. | Clear private/SMF state with existing fence, verify reset and banks, and check that HiFi4 CMU bits cleared. | Gate codec reuse and restart on verified stop. | Persistent status or control bits can refuse restart. Hardware clearing is unverified. |
+| B. `CMU+0x194` grant and watchdog | Grant `0x104b98/0x104ca0`, clear `0x1049d8/0x104ae0`, watchdog `0x103f9a/0x1040a2` and `0x103fb8/0x1040c0`. | D1-S adds the wake grant. AP watchdog gating still follows the local policy. | AP LPU gating is outside this change. | Watchdog behavior may differ during AP LPU. |
+| B. `CMU+0x1e0` | DSP clears `0x104b3c/0x104c44` and `0x104b40/0x104c48`, AP path `0x12e680/0x12eddc`. | D1-S adds the paired HiFi4 clears. AP bits are conditional on the local LPU path. | Preserve other bits and the AP hold. | Whole-chip LPU behavior can differ. |
+| B. AP wake masks `CMU+0x84/+0x88/+0x1d4/+0x21c` | `0x12e696–a2/0x12edf2–fe`. | Optional local LPU only, blocked by the DSP hold. | Deviation 1. | No DSP-live AP LPU wake-mask behavior. |
+| B. AP LPU clock and selector fields | `0x12e640–cc/0x12ed9c–0x12ee28` and `0x12e324/0x12ea80`. | BOOT2 baseline, optional local mode-1 path. | AP power policy is outside D1-S. | Clock selection and restore scope differ. |
+| B. AP sleep fields `AON+0x88/+0x90/+0x144` | `0x10195e00–1c` both, `0x12db0c/0x12e268` → `0x12da98/0x12e1f4`. | Inherit BOOT2 on bare idle. AP0 retention is set by the optional local LPU path. | Deviation 1. | DSP-live AP0 retention transition is absent. |
+| B. DSP fields `AON+0x144/+0x148` | `0x10195330` and `0x10195400` both, `0x105b2024/0x104dd4e4`. | D1-S removes the retained-sleep difference. Both leave retention selected after wake until full stop. | Preserve HiFi4 TCM. | Live accessibility during retained sleep remains unverified. |
+| B. APC1 banks and other spare RAM | `0x101954f8` and `0x10195502` both, `0x105b1f44/0x104dd404`. | Main line, asked. DSP uses banks 32–39 exclusively. | AP startup owns unused system banks. | Initial active state and current draw can differ. |
+| B. `PSC+0x16c` active groups | `0x113b6c/0x113df0`, active bitmap `0x20107330/0x20107370`. | Apply group 4's two bits directly. | Preserve other owners' fields. | Stock can recompute additional bits. |
+| B. `PSC+0x174` sleep groups | `0x101954f0` both, `0x113cec/0x113f70`, sleep bitmap `0x20107328/0x20107368`. | D1-S adds the group-4 clear at IRQ 78. Global accounting and AP selective updates remain different. | Apply only the HiFi4 group and avoid AP LPU while live. | Non-DSP groups may differ. |
+| B. Shared block 0 subfields | `0x1019550e` both, `0x1140d8/0x11435c`, BOOT2 `0x10045130`. | Main line, asked. | HiFi4's shared mask is zero. | Adjacent ICS or radio accessibility remains unverified. |
+| B. DSP island `PSC+0xa8/+0x180` | `0x10195330/0x10195400` both, mode 4 `0x12d94c/0x12e0a8`. | Normal open and close match. Auto power-down omitted under deviation 2. | Ordinary stop owns mode-4 teardown. | In-place mode-4 wake is unavailable. |
+| B. AXI force and ACK | `0x103ae8/0x103bf0`, `0x103b68/0x103c70`. | Normal control stores match. Incomplete stop disposition is open, List C 6. | Preserve failure evidence and codec interlock. | A timeout can leave the force bit set. |
+| B. DMA selectors `CMU+0x1b8/+0x1bc/+0x1c0` | `0x10195afa/b00/b10` both, BOOT2 `0x10045616/1c/22`. | Main line, asked. DSP boot later writes its own values. | AP startup owns DMA routing. | Other DMA users can see BOOT2 selectors until DSP convergence. |
+| B. DMA field `CMU+0x284` | `0x10195b20` both, DSP `+0xe5bc9`, BOOT2 `0x10045610/32`. | Main line, asked. Upper field currently inherits BOOT2 until DSP store. | Same AP ownership as the other three selectors. | Live routing and the full word remain unverified. |
+| B. Sleep request and companion bytes | Remap `0x12e4f0/0x12ec4c`, LPU `0x12e2dc/0x12ea38`, deregister `0x106162/0x1062a2`. | D1-S matches stop request cleanup and preserves the companion. AP LPU reporting remains open. | Deviation 1. | DSP-only behavior matches the byte ownership. Joint-sleep status is absent. |
+| B. AP PSRAM and shared mappings | `0x1059d330/0x104c8588`, `0x1059da14/0x104c8c6c`, `0x1054dbd0/0x10478b88`. | Local MPU contract, write-through staging and guards. | Bound image and graph allocations. | DSP internal mapping, DMA extents and exact backing remain unknown. |
+| B. Resource slot and physical IPC pointers | `0x12bfcc/0x12c6c4` and `0x105bd468/0x104e8b10`. | Private backing and validated mirrors. Both pointer words survive close, as in stock. | Keep AP ownership of its bounds and lifecycle. | Publication interleaving differs. |
+| B. ICS static fields and RTC | `0x1056b708/0x104966d8`, `0x1056b69c/0x1049666c`, `0x10550770/0x1047b73c`. | Match the static header and initial ready bits. Publish one fast-counter-derived timestamp. | Existing local capture control plane has no RTC resync. | Timestamp units and update timing can differ. |
+| D1-S wake evidence | The zero-byte branch masks IRQ 7 and returns at `0x104ad4–da/0x104bdc–e2`. The malformed branch asserts. | Read `CMU+0x1e0` on these early exits. The diagnostic worker forwards the bounded sample. | Record the word seen on the IRQ before taking any wake action. | One extra AP register read on these exceptional paths. |
+
+[Stock AP sleep handlers](../../../stock-audio-study/part12-hifi4-sleep-request.md) ·
+[HiFi4 sleep path and wake evidence](../../../stock-audio-study/part13-hifi4-side-of-sleep.md) ·
+[Stock deviation audit](../../../stock-audio-study/part14-deviations-dsp-path.md)
 
 ## Review of 2026-12-10: findings and what was changed
 

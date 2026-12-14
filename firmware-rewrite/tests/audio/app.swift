@@ -137,6 +137,19 @@ func checkDSP(_ directory: URL) throws {
     }
 }
 
+// App build 19: the app's microphone takes the from-source firmware (KRIS-NUTTX/) at the revision it reports, and only from 101 on.
+func identRule() throws {
+    let cases: [(String, Bool, Int, Int, Bool)] = [("KRIS-NUTTX/216", false, 107, 107, true), ("KRIS-NUTTX/215", false, 105, 105, false),
+        ("KRIS-NUTTX/201", false, 100, 0, false), ("GLASSLYCFW-IO/111", true, 107, 107, true), ("RayNeo X3", false, 107, 0, false)]
+    for (name, ours, revision, asked, modes) in cases {
+        let ident = LensIdent(isLensNative: ours, revision: revision, name: name)
+        guard MicWire.revision(ident) == asked, MicWire.supportsModes(ident) == modes else {
+            throw Failed(what: "\(name) at \(revision): asked \(MicWire.revision(ident)), modes \(MicWire.supportsModes(ident))")
+        }
+    }
+    print("app: the microphone takes KRIS-NUTTX/ at its revision (107 with modes, 105 plain mono), not below 101")
+}
+
 do {
     let directory = URL(fileURLWithPath: CommandLine.arguments[1])
     if CommandLine.arguments.dropFirst(2).first == "dsp" {
@@ -150,6 +163,7 @@ do {
         }
         exit(0)
     }
+    try identRule()
     try check(directory, channels: 1, ms: 60)
     for ms in [20, 40, 60] { try check(directory, channels: 2, ms: ms) }
 } catch {

@@ -7,7 +7,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
     // The AP HAL sends one 32-bit analog-register transaction at a time.
     // This models the chip ID probe, the PMU's early calibration path and
-    // the PMU calendar RTC.
+    // the PMU calendar RTC. Each chip keeps its own page: a write of
+    // 0xa000 | page << 4 to register 0 selects it (hal_analogif's page
+    // switch; analog.c, bt.c and input.c's io_syspll_read use 0xa030 for
+    // page 3), and registers live at page << 10 | register.
     public class BesInternalSpi : IDoubleWordPeripheral, IKnownSize
     {
         public BesInternalSpi(IMachine machine)
@@ -23,10 +26,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             Array.Clear(controller, 0, controller.Length);
             Array.Clear(slaves, 0, slaves.Length);
+            Array.Clear(pages, 0, pages.Length);
             slaves[7, 0] = 0x1700;
             slaves[0, 0] = 0x18f0;
             slaves[0, 1] = 0x0650;
             slaves[5, 0x51] = 0x50;
+            // What BOOT2 leaves on the owner's glasses, as image 213 read it (Kris-Native-R8 docs/TRIAL-213-RESULT.md): the PMU's mode
+            // controls and the digital rail (sysfreq.c raises the system clock only on exactly these), and SYSPLL's number, chip 2 page 3.
+            slaves[0, 0x4a] = 0x43;
+            slaves[0, 0x15] = 0x43;
+            slaves[0, 0x0d] = 0xa299;
+            slaves[0, 0x46] = 0x4c84;
+            slaves[0, 0x74] = 0x4084;
+            slaves[0, 0x115] = 0x5a8e;
+            slaves[0, 0x72] = 0x198e;
+            slaves[2, 3 << 10 | 0x6e] = 0x9ba6;
+            slaves[2, 3 << 10 | 0x6f] = 0x20c4;
+            slaves[2, 3 << 10 | 0x70] = 0x0006;
+            slaves[2, 3 << 10 | 0x68] = 0x0000;
             received = false;
             response = 0;
         }
@@ -54,23 +71,29 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             int select = (int)((controller[1] >> 7) & 15);
             int register = (int)((value >> 18) & 0x3ff);
+            int page = pages[select], index = page << 10 | register;
             if((value & (1u << 28)) != 0)
             {
-                bool rtc = select == PmuSelect && register >= RtcValue && register < RtcValue + 4;
-                response = (uint)(rtc ? calendar.Read(register - RtcValue) : slaves[select, register]) << 2;
+                bool rtc = select == PmuSelect && page == 0 && register >= RtcValue && register < RtcValue + 4;
+                response = (uint)(rtc ? calendar.Read(register - RtcValue) : slaves[select, index]) << 2;
+            }
+            else if(register == 0 && ((value >> 2) & 0xffcf) == 0xa000)
+            {
+                pages[select] = (int)((value >> 6) & 3);
+                response = 0;
             }
             else
             {
                 ushort data = (ushort)(value >> 2);
-                if(select == 0 && register == 0x4f && (data & 0x8000) != 0)
+                if(select == 0 && page == 0 && register == 0x4f && (data & 0x8000) != 0)
                     data = (ushort)((data & ~0xc0) | 0x40);
-                if(select == PmuSelect && register == RtcControl && (data & RtcLoad) != 0)
+                if(select == PmuSelect && page == 0 && register == RtcControl && (data & RtcLoad) != 0)
                 {
                     calendar.Load(slaves[select, RtcLoadRegisters], slaves[select, RtcLoadRegisters + 1],
                                   slaves[select, RtcLoadRegisters + 2], slaves[select, RtcLoadRegisters + 3]);
                     data &= unchecked((ushort)~RtcLoad);
                 }
-                slaves[select, register] = data;
+                slaves[select, index] = data;
                 response = 0;
             }
             received = true;
@@ -156,7 +179,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private readonly PmuCalendar calendar;
         private readonly uint[] controller = new uint[0x1000 / 4];
-        private readonly ushort[,] slaves = new ushort[16, 1024];
+        private readonly ushort[,] slaves = new ushort[16, 4096];
+        private readonly int[] pages = new int[16];
         private bool received;
         private uint response;
     }

@@ -30,3 +30,6 @@ bool boot_sleep_test_watchdog(void) { sleep_test_watchdog_taken += sleep_test_wa
 #endif
 
 void *const keep_sleep[] = {sleep_deep, sleep_hold, sleep_status, sleep_switch, io_analog_read, io_analog_write};
+
+volatile uint32_t sleep_test_sysfreq;
+bool sysfreq_sleep_blocked(void) { return sleep_test_sysfreq != 0; }

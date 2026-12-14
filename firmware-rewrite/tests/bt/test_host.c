@@ -26,6 +26,8 @@ static uint32_t now = 5000;
 
 static jmp_buf reset_trial;
 static int notice, trial_resets;
+static bool serving, reached_last;
+bool dsp_trial_serving(void) { return serving; }       /* bsp/dsp.h: an open serve window, bounded by the DSP side */
 
 uint32_t boot_time_ms(void) { return now; }
 int display_power(bool on) { CHECK(on); CHECK_IS(notice++, 0); return 0; }
@@ -1133,6 +1135,26 @@ static void link_silence(void)
         CHECK(!notice && !trial_resets);
         puts("trial: armed, ATT writes and confirmation, no reset");
 
+        serving = true;                     /* 215: the app in local mode listens and writes nothing through a 120 s window */
+        run(30000);
+        for (int i = 0; i < 4; i++) run(30000);
+        CHECK(!notice && !trial_resets);
+        serving = false;
+        run(89000);
+        CHECK(!notice && !trial_resets);
+        from_phone(4, "\x52\x05\x80", 3, 251);
+        run(0);
+        puts("trial: armed, 150 s of silence inside a serve window and 89 s after it, no reset");
+
+        for (int i = 0; i < 5; i++) {       /* 216: the app only listens: no ATT for 150 s, its link layer completes our notifications */
+            run(30000);
+            rayneo_ble_packet((const uint8_t *)"\x04\x13\x05\x01\x40\x00\x01\x00", 8);
+        }
+        run(0);
+        CHECK(!notice && !trial_resets);
+        puts("trial: armed, 150 s with no ATT from the phone but our packets completed, no reset");
+
+        reached_last = true;                /* an earlier expiry would jump past this */
         rayneo_ble_packet((const uint8_t *)"\x04\x10\x01\x01", 4);
         CHECK_IS(rayneo_ble_status.state, RAYNEO_BLE_FAILED);
         now += 89000;
@@ -1144,6 +1166,7 @@ static void link_silence(void)
         rayneo_ble_run(now);
         CHECK(!"91 s of silence must end the trial");
     }
+    CHECK(reached_last);
     CHECK_IS(notice, 8);
     rayneo_ble_run(now + 500);
     CHECK_IS(trial_resets, 1);

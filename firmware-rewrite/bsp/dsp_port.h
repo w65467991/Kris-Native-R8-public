@@ -16,6 +16,9 @@ void dsp_unlock(unsigned flags);
 void dsp_barrier(void);
 void dsp_irq_disable(unsigned line);
 void dsp_irq_detach(unsigned line);
+void dsp_irq_bind(unsigned line, void (*handler)(void));
+void dsp_irq_mask(unsigned line);
+void dsp_irq_disarm(unsigned line);
 #if BSP_DSP_TRIAL
 bool dsp_irq_pending(unsigned line);
 #endif
@@ -56,6 +59,23 @@ static inline void dsp_irq_detach(unsigned line)
     dsp_irq_disable(line);
     irq_detach(16 + line);
 }
+
+static inline int dsp_irq_dispatch(int irq, void *context, void *arg)
+{
+    (void)irq;
+    (void)context;
+    ((void (*)(void))arg)();
+    return 0;
+}
+
+static inline void dsp_irq_bind(unsigned line, void (*handler)(void))
+{
+    irq_attach(16 + line, dsp_irq_dispatch, (void *)handler);
+}
+
+/* up_disable_irq includes the stock DSB and ISB. */
+static inline void dsp_irq_mask(unsigned line) { up_disable_irq(16 + line); }
+static inline void dsp_irq_disarm(unsigned line) { irq_detach(16 + line); }
 #if BSP_DSP_TRIAL
 static inline bool dsp_irq_pending(unsigned line)
 {
@@ -84,5 +104,14 @@ static inline void dsp_priority_restore(int had)
     sched_setparam(0, &param);
 }
 #endif
+
+/* hal_cmu_hifi4_{sleep,wakeup}_irq_register, in stock store order. */
+static inline void dsp_irq_arm(unsigned line, void (*handler)(void))
+{
+    dsp_irq_bind(line, handler);
+    dsp_write_byte(0xe000e400 + line, 0xa0);
+    dsp_write(0xe000e280 + (line / 32) * 4, 1u << (line % 32));
+    dsp_write(0xe000e100 + (line / 32) * 4, 1u << (line % 32));
+}
 
 #endif

@@ -38,7 +38,7 @@ def main():
     BUILD.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:] or TESTS:
         program = BUILD / f'test_{name}'
-        test, extra = ('host', ['-DBSP_DSP=1', f'-I{ROOT}/src', '-Wl,-dead_strip']) if name == 'trial' else (name, [])
+        test, extra = ('host', ['-DBSP_DSP=1', '-DBSP_DSP_TRIAL=1', f'-I{ROOT}/src', '-Wl,-dead_strip']) if name == 'trial' else (name, [])
         subprocess.run(['clang', *FLAGS, *extra, '-o', program, HERE / f'test_{test}.c', *(ROOT / s for s in TESTS[name]), '-lz'], check=True)
         subprocess.run([program], check=True)
 

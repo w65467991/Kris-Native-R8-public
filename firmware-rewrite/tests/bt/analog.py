@@ -534,8 +534,18 @@ def trial_201(elf, boot):
         'analog: stage=00000000 err=fffffffd dll reg=00005051 read=00000020 mask=00000040 want=00000040',
     ]
     wrong += [f'missing {line!r} in {ours.log!r}' for line in expected if line not in ours.log]
-    if len(ours.log.splitlines()) != 4:
-        wrong.append(f'expected four log lines, got {ours.log!r}')
+    # The NOR0 and PSRAM controller and PHY words BOOT2 leaves, nine lines after the clock line (to compare with the stock's at 0x13).
+    memory = ['analog: entry nor14/380=', 'analog: entry mc34/48/9c/a0/a4/e8/140=', 'analog: entry mc50-6c=', 'analog: entry mc70-8c=',
+              'analog: entry mc200/204/20c/400/404=', 'analog: entry mc224-240=', 'analog: entry mc244-260=', 'analog: entry mc264-278=',
+              'analog: entry phy04/20/40/44/48/4c=']
+    lines = ours.log.splitlines()
+    if [line.split('=')[0] + '=' for line in lines[1:10]] != [prefix.split('=')[0] + '=' for prefix in memory]:
+        wrong.append(f'expected the nine memory lines after the clock line, got {lines[1:10]!r}')
+    nor = f'analog: entry nor14/380={ours.state(0x40190014):08x}/{ours.state(0x40190380):08x} '
+    if not lines[1:2] or not lines[1].startswith(nor):
+        wrong.append(f'expected {nor!r} first, got {lines[1:2]!r}')
+    if len(lines) != 13:
+        wrong.append(f'expected thirteen log lines, got {ours.log!r}')
     return wrong
 
 

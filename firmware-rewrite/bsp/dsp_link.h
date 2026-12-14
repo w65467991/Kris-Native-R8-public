@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 uint32_t dsp_peer_ram(uint32_t address, uint32_t size);
+const char *dsp_buffer_kind(uint32_t address, uint32_t size);
 uint32_t dsp_fifo_ram(uint32_t address, uint32_t size);   /* 0 unless inside the FIFO window and off every link region */
 
 int dsp_link_prepare(void);

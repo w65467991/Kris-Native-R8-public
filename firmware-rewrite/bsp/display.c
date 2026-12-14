@@ -1,5 +1,6 @@
 /* See display.h for the interface and docs/hw/display.md for the study behind every step. */
 #include "display.h"
+#include "sysfreq.h"
 
 #include <errno.h>
 #include <math.h>
@@ -300,7 +301,7 @@ static uint8_t scan[2][ROWS * PITCH] __attribute__((aligned(32)));
 
 static struct {
     enum display_state state;
-    bool lcdc_ready, clocks_on, domain_on, pll_on, soft_spi, loaded, factory, calibrated, wanted, pixel_fallback;
+    bool lcdc_ready, clocks_on, domain_on, soft_spi, loaded, factory, calibrated, wanted, pixel_fallback;
     volatile bool busy;
     volatile uint8_t scanning;        /* eyes of the frame on its way */
     uint8_t next, id, row, level, failures, limit[2], pixel_bus;
@@ -503,24 +504,19 @@ static void pins_off(void)              /* first start: everything defined and o
 
 /* ====================================================================== clocks */
 
-static void pll_on(void)                /* display PLL: request once, then make sure it runs and is let through */
+static int pll_on(unsigned user)
 {
-    if (!d.pll_on) {
-        IO_REG(CMU + 0xe4) = 0x02;
-        io_delay_us(20);
-        d.pll_on = true;
-    }
-    uint32_t start = io_ms();
-    while (!(IO_REG(CMU + 0xe4) & 0x20) && io_ms() - start < 2) { }
-    IO_REG(CMU + 0xe4) = 0x20;
+    return sysfreq_pll_take(user);       /* LCDC retains its SYSPLL users across clock gating. */
 }
 
-static void pixel_clock(void)           /* the PLL divided by 17 */
+static int pixel_clock(void)            /* SYSPLL divided by 17 */
 {
+    int error = pll_on(SYSFREQ_PLL_PIXEL);
+    if (error) return error;
     change_shared(CMU + 0x10c, 0, 0x0f000000);
-    pll_on();
     IO_REG(CMU + 0x100) = 0x900;
     IO_REG(CMU + 0x104) = 0x1600;
+    return 0;
 }
 
 static void bus_clock_frame(void)       /* 48 MHz */
@@ -529,12 +525,14 @@ static void bus_clock_frame(void)       /* 48 MHz */
     IO_REG(CMU + 0x104) = 0x36000;
 }
 
-static void bus_clock_command(void)     /* "16 MHz" */
+static int bus_clock_command(void)      /* "16 MHz" */
 {
+    int error = pll_on(SYSFREQ_PLL_QSPI);
+    if (error) return error;
     change_shared(CMU + 0x10c, 0, 0x000c0000);
-    pll_on();
     IO_REG(CMU + 0x100) = 0x12000;
     IO_REG(CMU + 0x104) = 0x2c000;
+    return 0;
 }
 
 static void domain_on(void)             /* power domain of the display block: off after reset */
@@ -573,13 +571,14 @@ static void pulse(uint32_t assert, uint32_t release, uint32_t bits)
     IO_REG(CMU + release) = bits;
 }
 
-static void clocks_on(void)
+static int clocks_on(void)
 {
     bool first = !d.domain_on;
 
     if (d.clocks_on)
-        return;
-    pixel_clock();
+        return 0;
+    int error = pixel_clock();
+    if (error) return error;
     if (first)
         domain_on();
     IO_REG(CMU + 0x000) = 0x4000;
@@ -609,6 +608,7 @@ static void clocks_on(void)
     }
     io_delay_us(100);
     d.clocks_on = true;
+    return 0;
 }
 
 static void clocks_off(void)            /* also from the frame interrupt */
@@ -719,11 +719,13 @@ static void lcdc_layer(void)            /* 4-bit layer with 302 bytes per row, t
 static int command(uint8_t code, const uint8_t *data, unsigned count)
 {
     uint32_t words[2] = { 0, 0 };
-    int error = -ETIMEDOUT;
+    int error;
 
     for (unsigned i = 0; i < count; i++)
         words[i / 4] |= (uint32_t)data[i] << (24 - 8 * (i % 4));
-    bus_clock_command();
+    error = bus_clock_command();
+    if (error) return error;
+    error = -ETIMEDOUT;
     change(L_STATUS, COMMAND_DONE, 0);
     IO_REG(LCDC + 0x284) = code;
     for (unsigned i = 0; i < (count + 3) / 4; i++)
@@ -1002,12 +1004,13 @@ static int frame_send(const uint8_t *rows, unsigned first, unsigned count)
     bool dual = d.version == 0;
     bool together = !dual && d.geometry.shift[0] >> 1 == d.geometry.shift[1] >> 1;
 
-    clocks_on();
+    int error = clocks_on();
+    if (error) return fault(error);
     IO_REG(LCDC + 0x118) = size;
     IO_REG(LCDC + 0x058) = size;
     IO_REG(LCDC + 0x0ec) = size;
     IO_REG(LCDC + 0x0f0) = size;
-    int error = panel_command(dual ? LEFT : BOTH, 0x02, window, sizeof window);
+    error = panel_command(dual ? LEFT : BOTH, 0x02, window, sizeof window);
     if (!error && dual)
         error = panel_command(RIGHT, 0x02, window, sizeof window);
     if (error)
@@ -1064,6 +1067,7 @@ static void load_factory(void)
 
 static int start(void)
 {
+    int error;
     d.version = board_version();
     d.soft_spi = d.version <= 2;
     d.pixel_bus = 0;
@@ -1072,7 +1076,8 @@ static int start(void)
     if (!d.lcdc_ready)
         pins_off();
     else {
-        clocks_on();
+        error = clocks_on();
+        if (error) return error;
         select_eyes(BOTH, false);
     }
     supplies_on();
@@ -1088,14 +1093,15 @@ static int start(void)
         return -ENODEV;
 
     if (!d.lcdc_ready) {
-        clocks_on();
+        error = clocks_on();
+        if (error) return error;
         lcdc_setup();
         if (d.version == 0) {
             change_shared(CMU + 0x74, 0, 0x18000000);
             bus_pads(PIN_QSPI_R_V0, true);
         }
     }
-    int error = panel_setup();
+    error = panel_setup();
     if (error)
         return error;
 
@@ -1219,8 +1225,8 @@ int display_brightness(unsigned level)
     io_lock(IO_LOCK_DISPLAY);
     d.level = (uint8_t)level;
     if (running() && (error = frame_wait()) == 0) {
-        clocks_on();
-        error = panel_current();
+        error = clocks_on();
+        if (!error) error = panel_current();
         clocks_off();
     }
     io_unlock(IO_LOCK_DISPLAY);
@@ -1257,8 +1263,8 @@ int display_check(void)
         d.repairs += !error;
     } else if (running() && (error = frame_wait()) == 0) {
         bool good = false;
-        clocks_on();
-        for (int i = 0; i < 2 && !good; i++) {
+        error = clocks_on();
+        for (int i = 0; !error && i < 2 && !good; i++) {
             if (i)
                 io_sleep_ms(33);
             good = panel_is(LEFT, R_MIRROR_L, 0xff, 1) && panel_is(RIGHT, R_MIRROR_R, 0xff, 2);

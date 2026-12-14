@@ -193,7 +193,7 @@ Cold init at 0x10688a80 checks setup before the supply (0x10688a9e–0x10688ac0)
 
 All writes PROVEN (recorded); the meaning of single bits is LIKELY. CMU = 0x40000000.
 
-- **Display PLL**: CMU +0xe4 = 2, 20 us, wait for bit 5, write 0x20. The stock never switches it off in the paths that were run.
+- **Shared SYSPLL** (PLL 1): LCDC takes pixel user 6 and QSPI command user 13. PSRAM holds user 11. Stock disables a departing selector and drops its user (pixel 0x104bd8 / 0x104ce0, QSPI 0x104bf6 / 0x104cfe). SYSPLL stays powered while any holder remains. R8 takes the same display users through `sysfreq.c` and retains them across display clock gating.
 - **Power domain** 0x400850bc (key 0xcafe in the upper half): the stock steps only the bits that are set, with 1 ms pauses. LIKELY the
   domain is off after a reset of the chip.
 - **Clock selection** CMU +0x100 / +0x104 (set / clear): pixel clock = PLL / 17, bus 48 MHz for frames, slower for commands.
@@ -203,7 +203,7 @@ All writes PROVEN (recorded); the meaning of single bits is LIKELY. CMU = 0x4000
   as with the stock, from four different starting contents.
 
 **System frequency.** Around each transfer the stock asks for frequency level 15 (`hal_sysfreq_req` 0x114744, user 11). PROVEN.
-The levels 12 to 15 share one clock source and differ in the memory part of `hal_cmu_axi_sys_set_freq` 0x104120. What that is in MHz is UNKNOWN.
+Levels 12–15 share the crystal-family selector and differ in the system divider (0x104120 / 0x104228). Levels 13–15 also assert digital rail demand 0x08 (0x113ab0 / 0x113d34). The frame vote protects LCDC bus feeding. Delivered rates and frame margins remain **UNKNOWN**.
 Ours does not ask for anything: the frequency that BOOT2 left applies. **Open for the power area:** it must not go below that level while
 `display_wait()` says a frame is running. A starved LCDC sets error bits in +0x1c4; `display_status().errors` counts them.
 
@@ -284,7 +284,7 @@ with a simulated version -1 board. They also exercise one alternate-bus probe in
 | column offsets written directly | the stock writes 8 first and the middle distance a moment later |
 | brightness written by the thread | the stock writes it in the frame interrupt. Ours waits for the frame first |
 | 200 ms frame timeout | 1000 ms would freeze the UI for a second |
-| no `hal_sysfreq_req` | section 5 |
+| frame-scoped level 0x0f vote omitted | The stock raises its system divider and digital rail demand for LCDC bus service. R8 shares SYSPLL ownership through the pixel and QSPI users. See §5 |
 | pads and SPI controller are not written again at each start | they keep their values |
 
 **The same from a whole boot.** `emulator_compare.py` records a boot of the stock 1.0.4.12 and of our image in the emulator and compares the two logs:
@@ -309,7 +309,7 @@ pixel supply. The script returns the value the stock has just written. Run of 20
 |---|---|
 | shows a frame with every supply off and the panels in reset | section 3 |
 | has no MAX77713 on I2C bus 2. `emulator_ui.py` adds plain registers that accept anything | section 4 |
-| ignores the display PLL, the gates, the power domain and the clock selection | section 5; the domain register reads 0 = already on, so our steps for it never run there |
+| ignores SYSPLL lock behavior, the gates, the power domain and the clock selection | section 5; the domain register reads 0 = already on, so our steps for it never run there |
 | ignores pads and drive strength | section 1 |
 | shows the picture for +0x224 bit 0 with any layer setup | the layer table of `lcdc_layer()` |
 | ends a frame at once, a command too | about 4 ms; our timeouts and the two buffers are not exercised |

@@ -60,7 +60,7 @@ def writes(log, before):
 
 
 def final(log, fill):
-    state = {}
+    state = {0x400000e4: fill | 0x22}  # inherited PSRAM SYSPLL power and lock
     for entry in log:
         if entry[0] != 'W' or entry[1] in SEMAPHORES:
             continue

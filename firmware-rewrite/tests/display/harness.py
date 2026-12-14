@@ -782,6 +782,10 @@ class Ours(Machine):
             for symbol in file.get_section_by_name('.symtab').iter_symbols():
                 if symbol['st_info']['type'] in ('STT_FUNC', 'STT_OBJECT'):
                     self.symbols[symbol.name] = symbol['st_value']
+        if 'sysfreq_level' in self.symbols:
+            # BOOT2's inherited crystal-x2 system clock and the standing PSRAM PLL.
+            self.registers.update({0x40000060: 0x700, 0x400000e4: fill | 0x22,
+                                   0x4008004c: 0x00c00000, 0x40080184: 0x2000})
         self.memory_functions(self.hook)
         for name in ('io_lock', 'io_unlock', 'io_irq_save', 'io_irq_restore', 'io_sem_post', 'io_sem_drain'):
             self.hook(name, lambda m: 0)

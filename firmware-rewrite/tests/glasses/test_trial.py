@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""trial.py against glasses that are 100 lines of Python: whom it refuses, what it can say, breaks, the way back. No emulator; one minute.
+"""trial.py against glasses that are 100 lines of Python: whom it refuses, what it can say, breaks, the way back. No emulator; about eight minutes.
 
 The steps themselves need the real image: rehearse.py."""
 
@@ -19,7 +19,17 @@ sys.path.insert(0, str(HERE))
 import trial  # noqa: E402
 from relay import Relay  # noqa: E402
 wire = trial.wire
-PORTS = 47988, 47989                                    # relay, glasses
+def free_ports(n):
+    """Ports nothing listens on now, so a second run on this Mac (the SDK session's verification) does not meet this one."""
+    import socket
+    held = [socket.socket() for _ in range(n)]
+    for sock in held: sock.bind(('127.0.0.1', 0))
+    ports = tuple(sock.getsockname()[1] for sock in held)
+    for sock in held: sock.close()
+    return ports
+
+
+PORTS = free_ports(2)                                   # relay, glasses
 NAME = bytes.fromhex('02524e000001')
 
 
@@ -267,12 +277,24 @@ class Glasses:
         self.wake_lines[0 if self.sleeps == 'watchdog' else 1] = '00000400' if self.sleeps == 'watchdog' else '08000000'
         self.sleeping = False
 
-    async def dsp_run(self, command):
+    async def dsp_run(self, command, sysfreq=None):
         def line(text):
             self.dsp_n += 1
             self.report(trial.MICROPHONES, dict(ladder=dict(n=self.dsp_n, ms=self.dsp_n * 301, line=text)))
 
-        label = 'rung=05' if self.dsp == 'lost' else 'rung=01' if command == 'ladder' else 'banks24=1' if command == 'banks24' else 'wfi=1' if command == 'wfi' else 'stop=1'
+        if command == 'serve':                          # 215: the window runs its time whoever is connected; the counts stay in the report
+            line('D3 serve begin seconds=120 ch=1 pickup=-')
+            self.dsp_status = dict(self.dsp_status, state='serve', part=1)
+            self.serve_counts = dict(why='open', opens=0, handed=0)
+            line(f'D3 serve window open ms={self.dsp_n * 301}')
+            await asyncio.sleep(trial.SERVE_SECONDS * 0.1)
+            self.serve_counts = dict(why='time', opens=1, handed=1900, frames=1999, gaps=0, ts_gaps=0, open_ms=301, attach_ms=3000, end_ms=12301)
+            if self.two: self.serve_counts.update(kind=1, switches=2, two_ms=20000, two_frames=1000, two_handed=1000, opens=3)
+            self.dsp_status = dict(self.dsp_status, state='up', part=0)
+            line('serve done result=ok errno=0 ms=1')
+            return
+        label = ('rung=05' if self.dsp == 'lost' else 'rung=01' if command == 'ladder' else 'banks24=1' if command == 'banks24' else 'wfi=1' if command == 'wfi'
+                 else 'D2 rung=11' if command == 'capture' else 'stop=1')
         line(f'{label} begin')
         await asyncio.sleep(0.35)
         if self.dsp_n == 1:
@@ -283,7 +305,11 @@ class Glasses:
         line(f'{label} result=ok errno=0 ms=1')
         line('words cmu20=00000000 cmu94=00000000')
         line('beat')
-        self.dsp_status['state'] = 'up' if command in ('ladder', 'wfi') else 'down'        # wfi runs with the DSP up, banks24 with it down
+        self.dsp_status['state'] = 'up' if command in ('ladder', 'wfi', 'capture') else 'down'        # wfi and capture run with the DSP up, banks24 with it down
+        if command == 'ladder': self.dsp_held = sysfreq != 0     # 214: the HiFi4's vote for 0x13 for its lifetime, unless "sysfreq": 0
+        if command == 'capture':                        # 213's pace at 0x0b, real time under the vote
+            frames = 83 if getattr(self, 'dsp_held', False) and sysfreq != 0 else 44
+            self.dsp_counts = dict(up=1, stage='up', error=0, licence=0, frames=frames, bytes=frames * 240, gaps=0, late=0)
         count = ' rungs=10' if command == 'ladder' else ' parts=6' if command == 'stop' else ''
         line(f'{command} done result=ok errno=0 ms=1{count}')        # as the firmware writes it (bsp/dsp.c dsp_trial_run)
         if self.dsp == 'silent-after-stop' and command == 'stop':
@@ -308,25 +334,34 @@ class Glasses:
         elif business == trial.STATE and self.dies: asyncio.ensure_future(self.next_life())
         elif business == trial.STATE: self.reply(business, wire.envelope(1, dict(generalStatus=dict(battery=81))))
         elif business == trial.REPORT: self.reports(trial.kind(payload), json.loads(trial.envelope(payload)[3]))
+        elif business == trial.SOUND and self.sound and trial.kind(payload) == 58 and json.loads(trial.envelope(payload)[3]).get('rc') == 1:
+            for n in range(1, 4):                       # three type-59 messages that carry the bytes 'SND!'
+                self.reply(business, b'\x08\x01\x10\x3b\x28' + bytes([n]) + b'\x32\x04SND!')
 
     def reports(self, kind, request):
         if kind == trial.RECORD:
-            self.report(kind, dict(profile=self.profile, source=self.source, left=200, now=dict(boots=self.boots, stuck=self.stuck or 0, sleep_test=self.sleep_note, **(dict(analog=self.analog) if self.analog else {}), block=['4f544156', '50454e44', '00000001'])))
+            self.report(kind, dict(profile=self.profile, source=self.source, left=600 if self.dsp else 200, now=dict(boots=self.boots, stuck=self.stuck or 0, sleep_test=self.sleep_note, **(dict(analog=self.analog) if self.analog else {}), block=['4f544156', '50454e44', '00000001'])))
         elif kind == trial.LOG:
             text = (self.log or 'R8-BOOT: TRIAL 300S boot 1\r\nAP-NUTTX: battery 0\r\n' * 60).encode()
             part = text[request['from']:request['from'] + 1024]
             self.report(kind, {'from': request['from'], 'size': len(part), 'more': int(request['from'] + len(part) < len(text))}, part)
-        elif kind == trial.LINK: self.report(kind, dict(interval=24, mtu=515, phyTx=1, phyRx=1, filler='x' * 700))
+        elif kind == trial.LINK:
+            asked = self.__dict__['link_asked'] = self.__dict__.get('link_asked', 0) + 1     # soundDropped grows by 2 a question, as a full queue would
+            self.report(kind, dict(interval=24, mtu=515, phyTx=1, phyRx=1, soundDropped=2 * asked, soundFramesMax=3, filler='x' * 700))
         elif kind == trial.MICROPHONES and self.dsp:
             command = request.get('d3')
             if command:
-                assert command in ('ladder', 'stop', 'wfi', 'banks24') and (request.get('seconds') == trial.WFI_SECONDS) == (command == 'wfi')
-                self.dsp_requests.append(command)
-                refused = self.dsp == 'refuse'
+                assert command in ('ladder', 'capture', 'serve', 'stop', 'wfi', 'banks24')
+                assert request.get('seconds') == {'wfi': trial.WFI_SECONDS, 'capture': trial.CAPTURE_SECONDS, 'serve': trial.SERVE_SECONDS}.get(command)
+                assert ('ch' in request) == (command == 'serve') and (request.get('ch', 1), request.get('pickup')) in ((1, None), (2, 'around'))
+                assert 'sysfreq' not in request or (command in ('ladder', 'capture') and request['sysfreq'] == 0)
+                self.dsp_requests.append(command + (f" sysfreq={request['sysfreq']}" if 'sysfreq' in request else '') + (' ch=2' if request.get('ch') == 2 else ''))
+                refused = self.dsp in ('refuse', 'refuse-serve')
                 self.dsp_status = dict(state='up' if refused else command, error=-16 if refused else 0, request=request['request'])
-                if not refused: asyncio.ensure_future(self.dsp_run(command))
+                if not refused: asyncio.ensure_future(self.dsp_run(command, request.get('sysfreq')))
             else: self.dsp_polls += 1
-            self.report(kind, dict(trial=self.dsp_status))
+            self.report(kind, dict(trial=self.dsp_status, **(dict(mic=dict(dsp=self.dsp_counts)) if getattr(self, 'dsp_counts', None) else {}),
+                                   **(dict(serve=self.serve_counts) if getattr(self, 'serve_counts', None) else {})))
         elif kind == trial.BOARD and self.sleeps:
             self.deeps += 3 * self.deep
             self.report(kind, dict(ms=int(time.monotonic() * 1000), screen=dict(state=0), battery=dict(now=dict(ua=[-4000, -4000], average=[-4000, -4000])),
@@ -344,13 +379,13 @@ class Glasses:
             asyncio.ensure_future(self.next_life())
 
 
-def image(folder, build, source, sleep=None, dsp_trial=False):
+def image(folder, build, source, sleep=None, dsp_trial=False, lens=None):
     """Only what trial.py reads of an image: the address of its build text in word 12, and the text."""
     data = bytearray(0x2000)
     struct.pack_into('<I', data, 12, 0x20000000 + 0x10190000 + 0x1000)
     data[0x1000:0x1100] = (f'CHIP=best1700\nPROFILE=TRIAL 300S\nSOURCE={source}\nBUILD={build}\n' + (f'SLEEP={sleep}\n' if sleep else '')
-                          + ('DSP=1\nDSP_TRIAL=1\n' if dsp_trial else '')).encode().ljust(0x100, b'\0')
-    path = folder / f'image-{build}{sleep or ""}{"-dsp-trial" if dsp_trial else ""}.bin'
+                          + ('DSP=1\nDSP_TRIAL=1\n' if dsp_trial else '') + (f'LENS={lens}\n' if lens else '')).encode().ljust(0x100, b'\0')
+    path = folder / f'image-{build}{sleep or ""}{"-dsp-trial" if dsp_trial else ""}{lens or ""}.bin'
     path.write_bytes(data)
     return str(path)
 
@@ -438,7 +473,7 @@ async def main(folder):
 
     dsp_image = ('--image', image(folder, 201, ours['source'], dsp_trial=True))
     old110 = dict(name='GLASSLYCFW-IO/110')
-    for mode, steps in (('ok', ()), ('gap', ('ladder', 'stop')), ('lost', ()), ('refuse', ('ladder',)), ('silent-after-stop', ())):
+    for mode, steps in (('ok', ()), ('gap', ('ladder', 'stop')), ('lost', ()), ('refuse', ('ladder',)), ('refuse-serve', ('serve',)), ('silent-after-stop', ())):
         args = dsp_image + (('--steps', *steps) if steps else ())
         code, results, text, relay = await case(folder, f'dsp-{mode}', [dict(ours, dsp=mode, ends_when_asked=True), old110], more=args, default_steps=True)
         glasses = relay.glasses_fixture
@@ -448,11 +483,17 @@ async def main(folder):
             # the fixture has no microphones: quiet is only checked for its place in the order
             check(list(name for name in results if name in expected) == expected and all(results.get(name, {}).get('ok') for name in expected[1:] if name != 'quiet')
                   and 'd3' not in results and results.get('image', {}).get('dsp_trial')
-                  and glasses.dsp_requests == ['ladder', 'stop', 'ladder', 'wfi', 'stop', 'banks24'] and glasses.dsp_polls > 0,
-                  'DSP_TRIAL defaults: two ladder/stop pairs with wfi before the second stop, then battery, link, picture, quiet and banks24 last', text)
+                  and glasses.dsp_requests == ['ladder sysfreq=0', 'capture sysfreq=0', 'stop', 'ladder', 'capture', 'serve', 'wfi', 'stop', 'banks24'] and glasses.dsp_polls > 0
+                  and results.get('serve', {}).get('serve', {}).get('handed') == 1900 and results['serve'].get('window_open')
+                  and results['serve'].get('link') == dict(soundDropped=2, soundFramesMax=3)
+                  and results['serve'].get('losses') == dict(overrun=0, link=2, gaps=0, ts_gaps=0, phone=None)
+                  and results.get('capture0', {}).get('dsp', {}).get('frames') == 44 and results.get('capture', {}).get('dsp', {}).get('frames') == 83,
+                  'DSP_TRIAL defaults: ladder and capture with no clock vote, stop, a second ladder under the HiFi4\'s vote, capture (each its own counts), '
+                  'serve (away for the window, back for its counts), wfi, '
+                  'stop, then battery, link, picture, quiet and banks24 last', text)
             path = folder / 'dsp-ok/ladder-lines.txt'
             lines = path.read_text().splitlines() if path.exists() else []
-            check(glasses.begin_saved and len(lines) == len(results.get('ladder stream', {}).get('lines', [])) == 30
+            check(glasses.begin_saved and len(lines) == len(results.get('ladder stream', {}).get('lines', [])) == 42
                   and 'glasses_ms=301  n=1  rung=01 begin' in lines[0] and 'DSP 1 [301 ms] rung=01 begin' in text,
                   'DSP lines are printed and written with both clocks as they arrive', text)
         elif mode == 'gap':
@@ -461,19 +502,50 @@ async def main(folder):
         elif mode == 'lost':
             row = results.get('ladder', {})
             check(row.get('broken') and row.get('last_line') == 'rung=05 begin' and glasses.begin_saved
-                  and glasses.dsp_requests == ['ladder'] and not glasses.end_requests and 'stop' not in results,
+                  and glasses.dsp_requests == ['ladder sysfreq=0'] and not glasses.end_requests and 'stop' not in results,
                   'DSP link dies at rung=05 begin: last line saved, no further requests to start/stop or end the trial', text)
+        elif mode == 'refuse-serve':
+            row = results.get('serve', {})
+            check(row.get('ok') is False and row.get('opened') is False and row.get('error') == -16 and row.get('seconds', 99) < 3
+                  and glasses.dsp_requests == ['serve'], 'a refused serve ends at its status, without waiting for a line', text)
         elif mode == 'refuse':
             row = results.get('ladder', {})
             check(row.get('ok') is False and row.get('error') == -16 and row.get('trial', {}).get('request') == row.get('request')
-                  and glasses.dsp_requests == ['ladder'], 'DSP refusal comes from the matching trial.error', text)
+                  and glasses.dsp_requests == ['ladder sysfreq=0'], 'DSP refusal comes from the matching trial.error', text)
         else:
             row = results.get('stop', {})
             check(row.get('broken') and row.get('last_line') == 'stop done result=ok errno=0 ms=1 parts=6' and row.get('ok') is False
-                  and glasses.dsp_requests == ['ladder', 'stop'] and not glasses.end_requests and 'ladder2' not in results,
+                  and glasses.dsp_requests == ['ladder sysfreq=0', 'capture sysfreq=0', 'stop'] and not glasses.end_requests and 'ladder2' not in results,
                   'DSP stop says ok but the radio goes silent: no second pair', text)
 
-    run = await asyncio.create_subprocess_exec(sys.executable, '-B', HERE / 'trial.py', '47987', folder / 'never', '--real-glasses', '--wait', '2', stderr=asyncio.subprocess.PIPE)
+    # The owner's rule: microphone audio stays on the phone. From the real glasses no sound frame's bytes and no NAME.messages reach the Mac;
+    # the emulator keeps both (tests/audio/app.swift reads them).
+    code, results, text, relay = await case(folder, 'sound-kept', [dict(ours, sound=True), dict(name='GLASSLYCFW-IO/110')],
+                                            more=('--image', image(folder, 201, ours['source']), '--steps', 'quiet'))
+    frames = folder / 'sound-kept/frames.jsonl'
+    sound = [r for r in map(json.loads, frames.read_text().splitlines()) if r.get('business') == '0d'] if frames.exists() else []
+    check(len(sound) >= 3 and all('534e4421' in r.get('data', '') for r in sound) and (folder / 'sound-kept/quiet.messages').exists(),
+          'emulator: sound frames with their bytes, and quiet.messages (tests/audio/app.swift reads them)', text)
+    (folder / 'sound-not-kept').mkdir()
+    pipe = trial.Pipe(PORTS[0], folder / 'sound-not-kept', print, keep_sound=False)     # what --real-glasses makes
+    sound_message = b'\x08\x01\x10\x3b\x28\x01\x32\x04SND!'
+    pipe.record(trial.SOUND, sound_message)
+    pipe.record(trial.REPORT, b'\x08\x01\x10\x05')
+    pipe.file.close()
+    rows = [json.loads(line) for line in (folder / 'sound-not-kept/frames.jsonl').read_text().splitlines()]
+    check(rows[0].get('business') == '0d' and 'data' not in rows[0] and rows[0].get('size') == len(sound_message) and rows[0].get('kind') == 59
+          and rows[1].get('data') == '08011005' and not pipe.keep_sound,
+          'real glasses: a sound frame is written as its size and kind, no bytes; other frames whole; no NAME.messages (sound() writes them only with keep_sound)',
+          json.dumps(rows))
+
+    # 216: an image at lens revision 107 serves two channels "around", as the app opens them there
+    code, results, text, relay = await case(folder, 'dsp-two', [dict(ours, dsp='ok', two=True, ends_when_asked=True), old110],
+                                            more=('--image', image(folder, 201, ours['source'], dsp_trial=True, lens=107), '--steps', 'ladder2', 'capture', 'serve'))
+    check(relay.glasses_fixture.dsp_requests == ['ladder', 'capture', 'serve'] and results.get('serve', {}).get('ok')
+          and results['serve'].get('two', {}).get('ok') and results['serve']['two'].get('switches') == 2,
+          'lens revision 107: the window starts mono and its two-channel part (switches, frames handed) is judged on its own', text)
+
+    run = await asyncio.create_subprocess_exec(sys.executable, '-B', HERE / 'trial.py', str(free_ports(1)[0]), folder / 'never', '--real-glasses', '--wait', '2', stderr=asyncio.subprocess.PIPE)
     check(b'needs --image' in (await run.communicate())[1] and not (folder / 'never').exists(), '--real-glasses needs the image that was flashed')
 
     for port in trial.RIG:

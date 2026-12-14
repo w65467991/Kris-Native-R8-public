@@ -965,6 +965,45 @@ ITCM static int go(bool back)
     return result;
 }
 
+/* The NOR0 and PSRAM controller and PHY words as BOOT2 leaves them, read once at every boot: R8 keeps them while the system clock is
+   raised to 0x13 (sysfreq.c), so these lines are what to compare with the stock's live words at 0x13. Configuration and state
+   registers only, no command, FIFO or clear register: reading them changes nothing. The two NOR words come from look()'s own reads
+   (now.flash_timing, now.flash_delay): only the functions that own NOR0 hold its addresses (tests/boot/test_image.py test_nor). */
+static struct { char format[64]; uint32_t at[8]; } memory_words[] IN_RAM = {
+    { "analog: entry nor14/380=%/% mc00/0c/20/24/28/2c=%/%/%/%/%/%",
+      { 0, 0, MEMORY + 0x00, MEMORY + 0x0c, MEMORY + 0x20, MEMORY + 0x24, MEMORY + 0x28, MEMORY + 0x2c } },
+    { "analog: entry mc34/48/9c/a0/a4/e8/140=%/%/%/%/%/%/%",
+      { MEMORY + 0x34, MEMORY + 0x48, MEMORY + 0x9c, MEMORY + 0xa0, MEMORY + 0xa4, MEMORY + 0xe8, MEMORY + 0x140 } },
+    { "analog: entry mc50-6c=%/%/%/%/%/%/%/%",
+      { MEMORY + 0x50, MEMORY + 0x54, MEMORY + 0x58, MEMORY + 0x5c, MEMORY + 0x60, MEMORY + 0x64, MEMORY + 0x68, MEMORY + 0x6c } },
+    { "analog: entry mc70-8c=%/%/%/%/%/%/%/%",
+      { MEMORY + 0x70, MEMORY + 0x74, MEMORY + 0x78, MEMORY + 0x7c, MEMORY + 0x80, MEMORY + 0x84, MEMORY + 0x88, MEMORY + 0x8c } },
+    { "analog: entry mc200/204/20c/400/404=%/%/%/%/%",
+      { MEMORY + 0x200, MEMORY + 0x204, MEMORY + 0x20c, MEMORY + 0x400, MEMORY + 0x404 } },
+    { "analog: entry mc224-240=%/%/%/%/%/%/%/%",
+      { MEMORY + 0x224, MEMORY + 0x228, MEMORY + 0x22c, MEMORY + 0x230, MEMORY + 0x234, MEMORY + 0x238, MEMORY + 0x23c, MEMORY + 0x240 } },
+    { "analog: entry mc244-260=%/%/%/%/%/%/%/%",
+      { MEMORY + 0x244, MEMORY + 0x248, MEMORY + 0x24c, MEMORY + 0x250, MEMORY + 0x254, MEMORY + 0x258, MEMORY + 0x25c, MEMORY + 0x260 } },
+    { "analog: entry mc264-278=%/%/%/%/%/%",
+      { MEMORY + 0x264, MEMORY + 0x268, MEMORY + 0x26c, MEMORY + 0x270, MEMORY + 0x274, MEMORY + 0x278 } },
+    { "analog: entry phy04/20/40/44/48/4c=%/%/%/%/%/%",
+      { PHY + 0x04, PHY + 0x20, PHY + 0x40, PHY + 0x44, PHY + 0x48, PHY + 0x4c } },
+};
+
+ITCM static void log_memory(void)
+{
+    for (unsigned line = 0; line < sizeof memory_words / sizeof *memory_words; line++) {
+        uint32_t words[8];
+        for (unsigned i = 0; i < 8; i++)
+            words[i] = memory_words[line].at[i] ? REG(memory_words[line].at[i]) : 0;
+        if (!line) {
+            words[0] = now.flash_timing;
+            words[1] = now.flash_delay;
+        }
+        log_words(memory_words[line].format, words);
+    }
+}
+
 /* Reads only, but for the PSRAM test and the bus's own registers. 0 = to do, 1 = the stock's values are there already. */
 ITCM static int look(void)
 {
@@ -992,6 +1031,7 @@ ITCM static int look(void)
     clocks[4] = REG(AON + 0x4c);
     clocks[5] = REG(AON + 0x184);
     log_words(clock_line, clocks);
+    log_memory();
 
     if (!bus_open()) return ANALOG_NO_BUS;
     chip = analog_read(0x7000);

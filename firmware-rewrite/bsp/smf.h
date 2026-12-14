@@ -32,6 +32,7 @@ void smf_capture_begin(void);
 void smf_capture_end(void);
 #if BSP_DSP_TRIAL
 void smf_trial_capture_end(void);
+void smf_trial_reset_set_replies(void);
 #endif
 int smf_poll(void);
 bool smf_codec_failed(void);
@@ -41,7 +42,7 @@ int smf_stream_wait(void);
 int smf_codec_wait(bool running);
 int smf_get(uint8_t id, uint8_t selector, uint8_t out[SMF_GET_BYTES], unsigned minimum, unsigned *length);
 int smf_set(uint8_t id, uint8_t selector, const uint8_t *data, size_t size);
-int smf_fifo_alloc(uint32_t *address);
+int smf_fifo_alloc(uint32_t *address, uint32_t *allocated);
 int smf_fifo_free(uint32_t address);
 
 #endif

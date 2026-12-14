@@ -37,6 +37,11 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# boot-ap.py enters the AP directly: give it BOOT2's clock hand-over, as tests/dsp/emulator.py does (the glasses read cmu60 0081e702 in 213).
+# With it sysfreq.c finds its floor, and a raise to 0x13 runs the whole switch here; the platform holds BOOT2's rail and SYSPLL words.
+BOOT2_CLOCKS = ['sysbus WriteDoubleWord 0x40000060 0x0081e702', 'sysbus WriteDoubleWord 0x40000070 0x00601000',
+                'sysbus WriteDoubleWord 0x400000e4 0x22', 'sysbus WriteDoubleWord 0x4008004c 0x00c00000',
+                'sysbus WriteDoubleWord 0x40080180 0x2000']
 CHIP_RESET = '''sysbus AddWatchpointHook 0x400800c8 DoubleWord Write "if value & 0x4000: cpu.GetMachine()['sysbus.i2c0.left'].Mark('chip reset'); cpu.IsHalted = True"'''
 NEITHER = ['''python "d = monitor.Machine['sysbus.deepSleep']; d.Watchdog = monitor.Machine['sysbus.watchdog']; d.WatchdogStops = True; d.IgnoreLine = 59"''']   # tests/power: test-neither
 CLICKS = [(1.5, {'crown': 400}), *[(0.7, {'crown': 400})] * 4]
@@ -75,7 +80,7 @@ def boot(image, out, port):
         if sleep and os.environ.get('REHEARSE_NEITHER'): sleep += NEITHER
         if sleep and os.environ.get('REHEARSE_WATCHDOG_STOPS'):
             sleep.append("python \"d = monitor.Machine['sysbus.deepSleep']; d.Watchdog = monitor.Machine['sysbus.watchdog']; d.WatchdogStops = True\"")
-    bt.flash = lambda folder: [*audio.flash(folder), 'sysbus.codec SilentStart 0', *power.GAUGES.splitlines(), *sleep, CHIP_RESET]
+    bt.flash = lambda folder: [*audio.flash(folder), 'sysbus.codec SilentStart 0', *power.GAUGES.splitlines(), *sleep, *BOOT2_CLOCKS, CHIP_RESET]
     bt.boot(Options(image=image, out=out, port=port))
 
 

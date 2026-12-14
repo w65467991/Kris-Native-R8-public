@@ -11,7 +11,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'dsp'))
-from emulator import BOOT, STOCK, verify
+from emulator import BOOT, CLOCK_HANDOFF, STOCK, verify, verify_clock_hold
 
 
 def main():
@@ -48,6 +48,7 @@ def main():
         f' {{ cpu: cpu; aon: aonCmu{publish} }}"',
         f'sysbus.codec Load @{pcm}',
         'sysbus WriteDoubleWord 0x400001ac 0x80',
+        *CLOCK_HANDOFF,
         'sysbus WriteDoubleWord 0x400800c8 0x1300',
         'sysbus WriteDoubleWord 0x28000000 0xbe57ec1c',
         'sysbus WriteDoubleWord 0x283ff000 0x0002ba80',
@@ -89,6 +90,7 @@ def main():
         assert 'D5 step=1' not in uart and 'D5 release' not in uart
         assert phase == pre == post == pre_store == post_store == releases == stops == 0
     assert uart.index('D5 step=') < uart.index('D1 rung=01 ')
+    verify_clock_hold(uart, 2)          # the boot ladder and the hook's cold start, as in the DSP test
     verify(run, image)
     print(f'PASS: D5 {args.mode}, zero accesses in the release interval and the existing D3 proof')
 

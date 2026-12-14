@@ -5,8 +5,23 @@
 
 #include "display.h"
 #include "input.h"
+#include "sysfreq.h"
 
 #define CATCH __attribute__((noinline, used, noipa))
+
+#ifdef DISPLAY_SYSFREQ_TEST
+CATCH int snprintf(char *to, size_t size, const char *format, ...)
+{
+    (void)format;
+    if (size) *to = 0;
+    return 0;
+}
+__attribute__((section(".itcm"), noreturn))
+void boot_reset_chip_itcm(void) { for (;;) __asm__ volatile(""); }
+#else
+/* Audio and power register comparisons use the display only as a neighbour. */
+CATCH int sysfreq_pll_take(unsigned user) { (void)user; return 0; }
+#endif
 
 #if BSP_BTH
 #include "board.h"

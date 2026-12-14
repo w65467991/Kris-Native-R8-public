@@ -7,7 +7,7 @@
 #include "audio.h"
 #include "audio_opus.h"
 #include "input.h"
-#if BSP_DSP && !BSP_DSP_TRIAL
+#if BSP_DSP
 #include "audio_dsp.h"
 #endif
 
@@ -299,22 +299,29 @@ static void open_stream(const struct audio_request *r)
             deferred = *r;
             return;
         }
+#endif
+#if BSP_DSP
         struct audio_status backend;
+#if BSP_DSP_TRIAL
+        audio_dsp_serve_rate(r->two ? r->rate : 0);
+#endif
         int error = audio_start_opus(r->two ? AUDIO_BOTH : AUDIO_ARRAY, pickup);
         audio_status(&backend);
         bool dsp = !error && backend.dsp;
+#if !BSP_DSP_TRIAL
         if (dsp && r->two) length = 20;       /* the stock stereo encoder produces 20 ms packets */
+#endif
 #else
         int error = audio_start(r->two ? AUDIO_BOTH : AUDIO_ARRAY, pickup);
 #endif
         if (!error) {
-#if BSP_DSP && !BSP_DSP_TRIAL
+#if BSP_DSP
             if (!dsp)
 #endif
             audio_opus_start(r->two ? 2 : 1);
             *s = (struct audio_stream_status){
                 .open = true, .flags = r->flags, .fast = r->fast != 0, .channels = r->two ? 2 : 1, .pickup = pickup,
-#if BSP_DSP && !BSP_DSP_TRIAL
+#if BSP_DSP
                 .dsp = dsp,
 #endif
                 .rate = (uint8_t)(length / 20 - 1), .bound = (uint8_t)((r->lag + length - 1) / length),
@@ -361,7 +368,7 @@ static void send_packet(void)
         set_fast(true);
 }
 
-#if BSP_DSP && !BSP_DSP_TRIAL
+#if BSP_DSP
 static void listen_dsp(void)
 {
     struct audio_stream_status *s = &stream.status;
@@ -407,7 +414,7 @@ static void listen(void)
         report(CLOSED, NULL, 0);
         return;
     }
-#if BSP_DSP && !BSP_DSP_TRIAL
+#if BSP_DSP
     if (s->dsp) {
         listen_dsp();
         return;

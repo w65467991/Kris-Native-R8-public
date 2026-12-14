@@ -4,6 +4,7 @@
 
 #include "display.h"
 #include "input.h"
+#include "sysfreq.h"
 
 uint32_t host_ms;
 static uint32_t words[4096];
@@ -19,3 +20,5 @@ void io_irq_restore(uint32_t state) { (void)state; }
 void io_nvic_attach(unsigned line, void (*handler)(void)) { (void)line; (void)handler; }
 void io_sleep_ms(uint32_t ms) { host_ms += ms; }
 void io_log(const char *format, ...) { (void)format; }
+
+int sysfreq_pll_take(unsigned user) { (void)user; return 0; }

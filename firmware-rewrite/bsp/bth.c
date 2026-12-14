@@ -120,14 +120,17 @@ static bool controller_access(bool open)
     return correct;
 }
 
-static int flash_idle(unsigned *polls, uint32_t *last)
+/* Always part of flash_wake: the image check lists the functions that hold the BTH NOR controller's address,
+ * and this helper is not one of its own (it was inlined by choice of the compiler until its loop grew). */
+static inline __attribute__((always_inline)) int flash_idle(unsigned *polls, uint32_t *last)
 {
-    uint32_t start = dsp_read(0x40000288);
+    uint32_t start = dsp_read(0x40000288), slow = dsp_read(AON_SLOW);
     do {
         (*polls)++;
         *last = dsp_read(BTH_NOR_CONTROLLER + 0xc);
         if (!(*last & 1u)) return 0;
-    } while (*polls < 100000 && dsp_read(0x40000288) - start < FLASH_MS * 6000);
+    } while (dsp_read(0x40000288) - start < FLASH_MS * 6000 &&
+             dsp_read(AON_SLOW) - slow < (FLASH_MS * 16384 + 999) / 1000 + 1);
     return -ETIMEDOUT;
 }
 
@@ -170,10 +173,9 @@ static bool slow_delay(void)
 {
     uint32_t first = dsp_read(AON_SLOW);
     uint32_t start = dsp_read(0x40000288);
-    for (unsigned tries = 0; tries < 100000; tries++) {
+    do {
         if (dsp_read(AON_SLOW) - first >= 16) return true;
-        if (dsp_read(0x40000288) - start >= 12000) break;
-    }
+    } while (dsp_read(0x40000288) - start < 12000);
     return false;
 }
 

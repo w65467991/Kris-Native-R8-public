@@ -80,6 +80,16 @@ check(set(supplies(m)) == set(NAMES.values()), 'everything on')
 check(m.call('display_power', 0) == 0 and state(m) == OFF and supplies(m) == [], 'everything off')
 finish(m, True)
 
+# The LCDC's SYSPLL users are taken as hal_cmu_pll_enable 0x1141cc / 0x114450 takes them: the lock is polled, 0x20 is written whatever
+# the poll found, and the display goes on. Before bsp/sysfreq.c the display did the same; a missing lock bit must not darken the lens.
+m = job('SYSPLL lock bit missing at the pixel acquire')
+m.registers[0x400000e4] = 2
+check(m.call('display_power', 1) == 0 and state(m) == ON, 'starts anyway, as the stock does')
+check(any(e[:3] == ('W', 0x400000e4, 0x20) for e in m.log), 'the lock bit is written as the stock writes it')
+check(m.call('display_power', 0) == 0 and state(m) == OFF, 'stops')
+finish(m, True)
+
+
 panel_lies('no panel (ID reads 00)', 0, 0x34, 0x00)
 panel_lies('another panel (ID reads 88)', 0, 0x34, 0x88)
 panel_lies('left mirror register does not hold', 0, 0x36, 0x00)

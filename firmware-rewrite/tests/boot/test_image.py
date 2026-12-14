@@ -247,11 +247,14 @@ class Everywhere(unittest.TestCase):
         dsp_trial = image.profile.get('DSP_TRIAL')
         common = {'dsp_stop', 'dsp_link_start', 'smf_prepare', 'rptun_initialize', 'audio_codec_dsp_start',
                   'audio_dsp_stage', 'dsp_licence_answer', 'dsp_up_mode', 'smf_pool', 'dsp_wakeup_library', 'dsp_up_library'}
-        service = {'dsp_ladder', 'dsp_start', 'audio_dsp_qualify', 'audio_dsp_tick', 'audio_start_opus',
-                   'audio_read_opus', 'rayneo_audio_probe'}
+        service = {'dsp_ladder', 'dsp_start', 'audio_dsp_qualify', 'audio_dsp_tick', 'rayneo_audio_probe'}
+        # From image 215 the trial's serve step hands the HiFi4's packets to the phone's stream, so the stream's two
+        # entries are in the trial image too; the service that starts the DSP by itself stays out of it.
+        stream = {'audio_start_opus', 'audio_read_opus'}
         on_request = {'dsp_trial_queue', 'dsp_trial_run', 'dsp_trial_status', 'audio_dsp_capture_trial',
-                      'rayneo_audio_trial_forward'}
+                      'audio_dsp_serve_trial', 'dsp_trial_serving', 'rayneo_audio_trial_forward'}
         self.assertEqual(common & image.symbols.keys(), common if dsp else set())
+        self.assertEqual(stream & image.symbols.keys(), stream if dsp else set())
         self.assertEqual(service & image.symbols.keys(), service if dsp and not dsp_trial else set())
         self.assertEqual(on_request & image.symbols.keys(), on_request if dsp_trial else set())
         if dsp_trial:
@@ -391,6 +394,12 @@ class Everywhere(unittest.TestCase):
             for mask in ('0x400001d', '0x400001f'):             # FLASH_BITS of analog.c, 0x0400001f, a mask of the clock word, not a pointer: as it is
                 if there.get(mask) == ['look']:                 # (203), or with bit 1 cleared by the compiler (201)
                     del there[mask]
+            # The same mask, NOR0's source field in CMU+0x60 (P18 §2), read by sysfreq.c's initialize() to record the flash clock it must
+            # keep. Allowed by object, as the DSP's mask below: analog.c's look() and sysfreq.c's initialize(), nobody else.
+            nor0 = 0x0400001f
+            if hex(nor0) in there:
+                self.assertLessEqual(set(there.pop(hex(nor0))), {'look', 'initialize'})
+                self.assertLessEqual({image.object(entry) for entry in image.holders[nor0]}, {'analog', 'sysfreq'})
             # hal_cmu_dsp_reset_{clear,set} clock and reset bitmask.
             dsp_mask = 0x10000010
             if image.profile.get('DSP') and hex(dsp_mask) in there:

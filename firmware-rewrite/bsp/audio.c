@@ -204,11 +204,23 @@ static bool answers(uint32_t address)
  * Both set the slave before every transfer, so they do not disturb each other; hardware locks keep the radio core out. */
 enum { BUS_LOCK = CMU + 0xc8, BUS_LOCK_RADIO = AON + 0x108 };
 
+/* Both polls below allowed 20,000 reads. Kept as time, as input.c's pmu_frame does: seven instructions a poll at 52 MHz is
+ * about 2.7 ms, so a faster system clock (sysfreq.c raises it to 0x13 while the HiFi4 runs) does not shorten them. The slow
+ * ticks end the wait if the 6 MHz counter stopped. */
+enum { POLL_FAST = (20000 * 7 * 6 + 51) / 52, POLL_SLOW = 46 };
+
+static bool polls_left(uint32_t fast, uint32_t slow)
+{
+    return IO_REG(CMU + 0x288) - fast < POLL_FAST && IO_REG(AON + 0x50) - slow < POLL_SLOW;
+}
+
 static bool take(uint32_t lock)
 {
-    for (unsigned i = 0; i < 20000; i++)
+    uint32_t fast = IO_REG(CMU + 0x288), slow = IO_REG(AON + 0x50);
+    do
         if (IO_REG(lock) & 1)
             return true;
+    while (polls_left(fast, slow));
     return false;
 }
 
@@ -219,13 +231,15 @@ static bool frame(uint32_t word, uint16_t *reply)
     IO_REG(ISPI + 0x20) = 0xffffffff;
     IO_REG(ISPI + 0x30) = 0;
     IO_REG(ISPI + 0x08) = word;
-    for (unsigned i = 0; i < 20000; i++)
+    uint32_t fast = IO_REG(CMU + 0x288), slow = IO_REG(AON + 0x50);
+    do
         if ((IO_REG(ISPI + 0x0c) & 0x14) == 4) {                        /* a word is there, nothing under way */
             uint32_t value = IO_REG(ISPI + 0x08);
             if (reply)
                 *reply = (uint16_t)(value >> 2);
             return true;
         }
+    while (polls_left(fast, slow));
     return false;
 }
 
@@ -390,9 +404,11 @@ static bool codec_power_on(void)
     IO_REG(AON + 0xa0) = 0x0e;
     IO_REG(CMU + 0x178) = 0x400;
     (void)IO_REG(CMU);
+    barrier();                                  /* the stock's read and dsb sy at 0x104de2 / 0x104eea, before the reset store */
     IO_REG(AON + 0xcc) = 0x02;                  /* hal_cmu_codec_reset_clear */
     IO_REG(CMU + 0x18c) = 0x400;
     (void)IO_REG(CMU);
+    barrier();                                  /* and at 0x105158 / 0x105260, before the AON read */
     (void)IO_REG(AON);
     barrier();
     return true;

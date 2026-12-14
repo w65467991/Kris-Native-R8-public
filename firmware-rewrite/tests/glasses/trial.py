@@ -60,7 +60,23 @@ D5_KWS_BUDGET = sum(D5_KWS_PERIODS) + 6
 # 209: the first ladder holds 15 s after the HiFi4's first sleep request and probes memory one read at a time (+20 s); 'wfi' lets the M55 idle in WFI for
 # WFI_SECONDS with the DSP up (the image forbids it otherwise), between the second start and the second stop (docs/TRIAL-208-RESULT.md)
 WFI_SECONDS = 15
-DSP_STEPS = {'ladder': 80, 'stop': 20, 'ladder2': 60, 'wfi': WFI_SECONDS + 10, 'stop2': 20}
+# 211: 'capture' right after the first ladder, while the DSP is up: the microphones through the DSP, the core function, read before any stop can take the DSP
+# down (on 210 the stop failed its readback and quiet found the DSP down). The image records CAPTURE_SECONDS - 1 s, stops, starts again and records 1 s;
+# its counts (frames, bytes, gaps, late, licence) come back in the report's mic.dsp, no audio leaves the glasses.
+# 213: 'capture0' first, the same capture with "sysfreq": 0 (trial only: the recorder does not ask for the stock's system clock, 212's behaviour), then
+# 'capture' as the product records (the recorder asks for level 0x13 before its source Add and releases it after the stop, as the stock): an A/B in one boot.
+# 214: the A/B by the HiFi4's lifetime: the first ladder and capture0 with "sysfreq": 0 (no vote at all: 213's level 0x0b, the reference), the stop, then
+# ladder2 takes the HiFi4's vote for 0x13 before its start (the raise with no HiFi4 running; released after stop2's part 6, as the stock holds 0x13 whenever
+# awake), and 'capture' records under it. A raise under a running HiFi4 is never asked for. If the raise freezes, the first half's lines are out already.
+CAPTURE_SECONDS = 5
+# 215: 'serve' after capture, under the same hold: for SERVE_SECONDS the HiFi4's frames feed the phone's ordinary open. This program lets go of the
+# port after "D3 serve window open", the rig hands the glasses to the app in local mode, and the owner records in its 录音 page and plays it back (the
+# owner's choice, 2026-12-12). No sound reaches the Mac. After the window it comes back, reads the report's "serve" counts and asks for one press.
+SERVE_SECONDS = 120
+DSP_STEPS = {'ladder': 80, 'capture0': CAPTURE_SECONDS + 15, 'stop': 20, 'ladder2': 80, 'capture': CAPTURE_SECONDS + 15,
+             'serve': SERVE_SECONDS + 150, 'wfi': WFI_SECONDS + 10, 'stop2': 20}
+# step name -> the d3 command and its extra fields; otherwise the name without a trailing 2
+DSP_COMMANDS = {'ladder': ('ladder', {'sysfreq': 0}), 'capture0': ('capture', {'sysfreq': 0})}
 DSP_LAST = {'banks24': 20}     # last of all: only the stores 207 made beyond the stock for banks 24-31; it may end the link (the 90 s watch brings 110 back)
 SCALE = float(os.environ.get('TRIAL_TIME_SCALE', 1))   # test_trial.py only: its made-up glasses sleep 10 times shorter
 WOKEN, ARMED = 0x5357, 0x5354                          # the sleep test's note in the record, bsp/sleep.h: 'SW' | 0x8000 if the watchdog woke it | seconds; 'ST'
@@ -70,7 +86,7 @@ HOLD_THE_CROWN = '告诉戴眼镜的人：请按住旋钮，数到十二再松�
 PAGES = [dict(name='test', test=True, lines=['方框完整，按一下旋钮', '缺边、花屏、两眼不一样，连按两下']),
          dict(name='quiet', lines=['请安静五秒', '先不要说话']),
          dict(name='wearer', lines=['请大声从一数到十']),
-         dict(name='other', lines=['请旁边的人从一数到十', '你自己不要出声。没有别人就按一下旋钮']),
+         dict(name='other', lines=['用另一台手机放一段有人说话的视频', '你自己不要出声。放不了就按一下旋钮']),
          dict(name='forward', lines=['把旋钮往前连续转一段', '朝镜片方向，像平时翻页那样']),
          dict(name='back', lines=['现在往回连续转一段', '也像平时那样转']),
          dict(name='dark', lines=['屏幕马上变黑，这是正常的', '黑了以后数到十', '然后先低头，再抬头']),
@@ -82,6 +98,9 @@ PAGES = [dict(name='test', test=True, lines=['方框完整，按一下旋钮', '
          dict(name='sleep', lines=['屏幕会黑一分钟左右，这是正常的', '什么都不用按，也不要合上']),
          dict(name='dark2', lines=['屏幕再黑二十秒', '不用动它']),
          dict(name='fold2', lines=['最后一次：请摘下眼镜，合上镜腿', '数到二十，再打开、戴上']),
+         dict(name='serve', lines=['跟手机上的 Kris 打字：开始录音', '说十秒话，再打：停止录音', '然后在「记忆」里回放听', '请在两分钟内做完']),
+         dict(name='serve2', lines=['跟手机上的 Kris 打字：开始录音', '先自己说十秒，再用另一台手机放十秒视频', '再打：停止录音，然后回放听', '请在两分钟内做完']),
+         dict(name='serve_end', lines=['试听结束', '声音清楚，按一下旋钮', '听不清或有杂音，连按两下']),
          dict(name='end', lines=['试完了，谢谢', '眼镜马上重启，会黑两三分钟', '请不要按它，也不要合上'])]
 
 
@@ -130,8 +149,10 @@ def kind(payload):
 class Pipe:
     """One TCP connection after the other to the same port, RNLink frames on it, registered as a guest."""
 
-    def __init__(self, port, out, say):
-        self.port, self.say, self.start = port, say, time.monotonic()
+    def __init__(self, port, out, say, keep_sound=True):
+        # The owner's rule: microphone audio stays on the phone; the Mac gets counts and labels. On the real glasses (keep_sound False) a
+        # sound frame is written as its size and kind only, never its bytes.
+        self.port, self.say, self.start, self.keep_sound = port, say, time.monotonic(), keep_sound
         self.file = (out / 'frames.jsonl').open('a', buffering=1)
         self.reader = self.writer = self.task = self.trouble = None
         self.up, self.epoch, self.mtu, self.number = False, 0, 23, int.from_bytes(os.urandom(2), 'big')
@@ -140,6 +161,10 @@ class Pipe:
         self.on_ladder = None
 
     def now(self): return round(time.monotonic() - self.start, 3)
+
+    def record(self, business, payload):
+        if business == SOUND and not self.keep_sound: self.note(business=f'{business:02x}', size=len(payload), kind=kind(payload))
+        else: self.note(business=f'{business:02x}', data=payload.hex())
     def note(self, **fields): self.file.write(json.dumps(dict(t=self.now(), **fields), ensure_ascii=False) + '\n')
 
     def tell(self):
@@ -206,7 +231,7 @@ class Pipe:
             at = 3 + (body[2] >> 1 & 1) + (body[2] >> 5)
             if magic != b'\xaa\x55' or at >= len(body): continue
             business, payload = body[at], body[at + 1:]
-            self.note(business=f'{business:02x}', data=payload.hex())
+            self.record(business, payload)
             if self.on_ladder and business == REPORT and kind(payload) == MICROPHONES:
                 try: line = json.loads(envelope(payload).get(3, b'{}')).get('ladder')
                 except (ValueError, AttributeError): line = None
@@ -283,7 +308,7 @@ class Pipe:
 class Trial:
     def __init__(self, options, pages):
         self.options, self.out, self.pages = options, options.out, pages
-        self.pipe = Pipe(options.port, options.out, self.say)
+        self.pipe = Pipe(options.port, options.out, self.say, keep_sound=not options.real_glasses)
         self.results, self.missing = {}, set()          # missing: reports that this image does not have
         self.ends, self.boots, self.log_at, self.page, self.old, self.name = None, None, 0, False, None, None
         self.boards = []                                # every report 5
@@ -616,7 +641,8 @@ class Trial:
                     wearer={CLICK: 'good', DOUBLE: 'BAD'}.get(eye, 'no answer'), draws=cost(boards), screen=boards[-1].get('screen') if boards else None)
 
     async def sound(self, name, seconds, enough=lambda: False):
-        """Opens a stream as the app does. NAME.messages: [u16 size][message] as it came, for tests/audio/app.swift and sound.swift."""
+        """Opens a stream as the app does. NAME.messages: [u16 size][message] as it came, for tests/audio/app.swift and sound.swift: in the
+        emulator only. From the real glasses no sound is kept on the Mac (the owner's rule); only the counts below."""
         pipe, since, reports = self.pipe, len(self.pipe.seen), []
         await pipe.ask(SOUND, 58, dict(rc=1, ch=2, pickup='around', rate=2, lag=500), answer=False)
         try:
@@ -627,7 +653,8 @@ class Trial:
         finally:
             if pipe.up: await pipe.ask(SOUND, 58, dict(rc=2), answer=False)
             frames = [p for _, b, p in pipe.seen[since:] if b == SOUND and kind(p) == 59]
-            (self.out / f'{name}.messages').write_bytes(b''.join(struct.pack('<H', len(p)) + p for p in frames))
+            if pipe.keep_sound:
+                (self.out / f'{name}.messages').write_bytes(b''.join(struct.pack('<H', len(p)) + p for p in frames))
         numbers = [envelope(p).get(5, 0) for p in frames]
         gaps = sum((b - a) % 16384 - 1 for a, b in zip(numbers, numbers[1:]))
         loud = sorted((r['mic'] for r in reports[1:] or reports), key=lambda m: max(m['rms']))
@@ -896,27 +923,31 @@ class Trial:
         self.results['ladder stream'] = dict(lines=self.ladder_lines, gaps=self.ladder_gaps)
 
     async def dsp_step(self, name):
-        pipe, command = self.pipe, name.rstrip('2')
+        pipe = self.pipe
+        command, extra = DSP_COMMANDS.get(name, (name.rstrip('2'), {}))
         first_line, first_gap = len(self.ladder_lines), len(self.ladder_gaps)
         at, epoch, request = len(pipe.seen), pipe.epoch, secrets.randbelow(0xffffffff) + 1
         deadline = time.monotonic() + {**DSP_STEPS, **DSP_LAST}[name] * SCALE
         prefix = f'{command} done result='
-        status, done, broken, last_report = {}, None, False, None
+        status, done, broken, last_report, counts = {}, None, False, None, None
 
         def finished():
-            nonlocal at, status, last_report
+            nonlocal at, status, last_report, counts
             while at < len(pipe.seen):
                 received, business, payload = pipe.seen[at]
                 at += 1
                 if business == REPORT and kind(payload) == MICROPHONES:
-                    reply = json.loads(envelope(payload).get(3, b'{}')).get('trial', {})
+                    body = json.loads(envelope(payload).get(3, b'{}'))
+                    reply = body.get('trial', {})
                     if reply.get('request') == request:
                         status, last_report = reply, received
+                        counts = body.get('mic', {}).get('dsp', counts)
                         if status.get('error'): return status
             return next((row['line'] for row in self.ladder_lines[first_line:] if row['line'].startswith(prefix)), None)
 
         try:
-            data = dict(d3=command, request=request, **({'seconds': WFI_SECONDS} if command == 'wfi' else {}))
+            seconds = {'wfi': WFI_SECONDS, 'capture': CAPTURE_SECONDS}.get(command)
+            data = dict(d3=command, request=request, **({'seconds': seconds} if seconds else {}), **extra)
             while time.monotonic() < deadline:
                 await pipe.ask(REPORT, MICROPHONES, data, answer=False)
                 data = None                            # poll without issuing that command again
@@ -930,6 +961,9 @@ class Trial:
                 if epoch != pipe.epoch or not pipe.up: raise Lost('the DSP step lost its connection')
                 # A relay can still report connected until the phone's supervision timeout expires.
                 await self.d3_wait(time.monotonic() + 4 * SCALE, pipe.ask, REPORT, LINK)
+                if command == 'capture':                # the counts once the capture has ended: the last poll may predate its end
+                    report, _ = await self.d3_wait(time.monotonic() + 4 * SCALE, pipe.ask, REPORT, MICROPHONES)
+                    counts = report.get('mic', {}).get('dsp', counts)
             elif not status.get('error') and (last_report is None or pipe.now() - last_report > 4 * SCALE):
                 raise Lost('the DSP step timed out with no recent status reply')
             if epoch != pipe.epoch or not pipe.up: raise Lost('the DSP step lost its connection')
@@ -941,7 +975,102 @@ class Trial:
         return dict(ok=bool(done) and (done.rstrip() + ' ').startswith(prefix + 'ok ') and not broken and not status.get('error'), request=request, trial=status,
                     error=status.get('error'), done=done, broken=broken, no_answer=not done and not status.get('error'),
                     first_n=lines[0]['n'] if lines else None, last_n=last.get('n'), last_line=last.get('line'),
-                    gaps=self.ladder_gaps[first_gap:])
+                    gaps=self.ladder_gaps[first_gap:], **({'dsp': counts} if counts is not None else {}))
+
+    async def serve(self):
+        """The owner listens to the HiFi4's sound on the phone (see SERVE_SECONDS). ok: the window ran its time, the app's stream was attached and
+        fed, no sequence or stamp gaps. 'wearer' is the owner's press after the playback; window_open is the Mac's time of the opening line, for
+        comparing with the app's recording (lens-rig who.file): DSP sound lies between the report's attach_ms and end_ms."""
+        pipe, first_line = self.pipe, len(self.ladder_lines)
+        request = secrets.randbelow(0xffffffff) + 1
+        # 217: at lens revision 107 the app opens mono for Hey Kris first, then the recorder's two channels "around" by a close and a new
+        # open. The window starts mono (0x1d, as 215) and follows the phone: an open of the other kind switches the HiFi4's graph.
+        two = ((self.options.meant or {}).get('lens') or 0) >= 107
+        data = dict(d3='serve', request=request, seconds=SERVE_SECONDS, ch=1)
+
+        def line(*prefixes): return next((r['line'] for r in self.ladder_lines[first_line:] if r['line'].startswith(prefixes)), None)
+        at, status = len(pipe.seen), {}
+
+        def refused():                                  # as for the other steps: a refusal is the matching status with an error, maybe no line
+            nonlocal at, status
+            while at < len(pipe.seen):
+                _, business, payload = pipe.seen[at]
+                at += 1
+                if business == REPORT and kind(payload) == MICROPHONES:
+                    reply = json.loads(envelope(payload).get(3, b'{}')).get('trial', {})
+                    if reply.get('request') == request: status = reply
+            return status.get('error') or None
+
+        opened, deadline = None, time.monotonic() + 60 * SCALE
+        try:
+            while time.monotonic() < deadline:
+                await pipe.ask(REPORT, MICROPHONES, data, answer=False)
+                data = None                             # poll without issuing the command again
+                try: await self.d3_wait(min(deadline, time.monotonic() + SCALE), pipe.until,
+                                        lambda: line('D3 serve window open', 'D3 serve refused', 'serve done result=') or refused(), SCALE)
+                except asyncio.TimeoutError: continue
+                if line('D3 serve window open'): opened = (time.monotonic(), datetime.now().astimezone().isoformat(timespec="milliseconds"))
+                break
+        except (Lost, asyncio.TimeoutError):
+            self.halt = 'dsp link lost'
+            return dict(ok=False, broken=True, request=request)
+        if not opened:
+            return dict(ok=False, request=request, opened=False, error=status.get('error'), trial=status,
+                        lines=[r['line'] for r in self.ladder_lines[first_line:]][-8:])
+        async def link():                               # the sound queue's own counters (soundDropped: frames pushed out when full), since boot
+            try: return (await self.d3_wait(time.monotonic() + 4 * SCALE, pipe.ask, REPORT, LINK))[0]
+            except (Lost, asyncio.TimeoutError): return {}
+        before = await link()
+        await self.show('serve2' if two else 'serve')
+        pipe.close()                                    # the rig hands the glasses to the app, which reconnects by itself
+        await asyncio.sleep(max(0.0, opened[0] + (SERVE_SECONDS + 3) * SCALE - time.monotonic()))
+        found = await self.reach(90 * SCALE)
+        if found != 'ours':
+            self.halt = 'not ours after the serve window'
+            return dict(ok=False, request=request, window_open=opened[1], back=found)
+        report, status = None, {}
+        for _ in range(20):                             # the counts stay in the report until the next serve
+            try: body, _ = await self.d3_wait(time.monotonic() + 4 * SCALE, pipe.ask, REPORT, MICROPHONES)
+            except (Lost, asyncio.TimeoutError): continue
+            status, counts = body.get('trial', {}), body.get('serve') or body.get('mic', {}).get('serve')
+            if counts and counts.get('n', 1) >= 1 and counts.get('why') not in (None, 'none', 'open') and status.get('state') != 'serve':
+                report = counts
+                break
+            await asyncio.sleep(SCALE)
+        after = await link()
+        sound_link = {key: after[key] - before[key] for key in ('soundDropped',) if key in after and key in before}
+        if 'soundFramesMax' in after: sound_link['soundFramesMax'] = after['soundFramesMax']
+        if sound_link.get('soundDropped'): findings_link = ['link dropped %d' % sound_link['soundDropped']]
+        else: findings_link = []
+        since = len(pipe.seen)
+        await self.show('serve_end')
+        eye = None if self.options.alone else await self.gesture((CLICK, DOUBLE), 30, since)
+        fed = bool(report) and report.get('why') == 'time' and report.get('opens', 0) >= 1 and report.get('handed', 0) > 0
+        # the two-channel part (217): switched to, fed, and against 20 ms packets; the rest against 60 ms
+        both = dict(switches=report.get('switches', 0), two_ms=report.get('two_ms', 0), two_frames=report.get('two_frames', 0),
+                    two_handed=report.get('two_handed', 0), one_ms=report.get('one_ms'), two_rate=report.get('two_rate')) if report else {}
+        if both: both['ok'] = both['switches'] >= 1 and both['two_handed'] > 0
+        # Findings, not failures: a 500 ms media wait goes on as the stock's does (deviation 8), and a short count says the window lost frames.
+        two_ms, two_frames = (report.get('two_ms', 0), report.get('two_frames', 0)) if report else (0, 0)
+        period2 = 20 * ((report.get('two_rate') or 0) + 1) if report else 20     # 217: the app's rate 2 makes 60 ms two-channel packets
+        # one_ms (217): the time one-channel parts ran; without it, the window less the two-channel time and 300 ms a switch (no graph runs then)
+        one_ms = (report.get('one_ms') if 'one_ms' in report else report.get('window_ms', 0) - two_ms - 300 * report.get('switches', 0)) if report else 0
+        findings = [] if not report else [*(['waits %d' % report['waits']] if report.get('waits') else []),
+                                          *(['%s %d' % (key, report[key]) for key in ('odd', 'refused', 'overrun') if report.get(key)]),
+                                          *(['two-channel frames %d of %d' % (two_frames, two_ms // period2)]
+                                            if two_ms and two_frames < 0.95 * two_ms / period2 else []),
+                                          *(['mono frames %d of %d' % (report.get('frames', 0) - two_frames, one_ms // 60)]
+                                            if one_ms > 1000 and report.get('frames', 0) - two_frames < 0.95 * one_ms / 60 else [])]
+        # Losses side by side, each at its own place: overrun = the serve queue between the HiFi4 reader and the stream (before the sequence
+        # number, so it leaves no hole the phone can see); link = the link's sound queue (soundDropped); gaps = holes in the sequence the
+        # stream gave. The phone's own count of holes comes from rayneo-fe afterwards. two_rate is the last two-channel part's rate only.
+        losses = dict(overrun=report.get('overrun', 0), link=sound_link.get('soundDropped'), gaps=report.get('gaps'),
+                      ts_gaps=report.get('ts_gaps'), phone=None) if report else {}
+        return dict(ok=fed and not report.get('gaps') and not report.get('ts_gaps') and not status.get('error'), request=request, findings=findings + findings_link,
+                    window_open=opened[1], serve=report, trial=status, wearer={CLICK: 'clear', DOUBLE: 'NOT CLEAR'}.get(eye, 'no answer'), link=sound_link,
+                    losses=losses,
+                    **({'two': both} if two else {}),
+                    lines=[r['line'] for r in self.ladder_lines[first_line:] if r['line'].startswith('D3 serve')][:12])
 
     async def d3(self):
         """Compare stereo PCM slots, then run the five draw measurements with the lens page open and dark."""
@@ -1041,7 +1170,7 @@ class Trial:
             if self.left() < needs + TAIL: return self.save(name, ok=None, skipped=f'{self.left():.0f} s left, it may take {needs}')
             begin = time.monotonic()
             try:
-                result = await (self.dsp_step(name) if name in DSP_STEPS or name in DSP_LAST else getattr(self, name)())
+                result = await (self.serve() if name == 'serve' else self.dsp_step(name) if name in DSP_STEPS or name in DSP_LAST else getattr(self, name)())
                 return self.save(name, **{**result, 'seconds': round(time.monotonic() - begin, 1), 'attempt': attempt})
             except Lost:
                 self.say(f'{name}: the link broke, {self.left():.0f} s left')
@@ -1097,7 +1226,9 @@ class Trial:
         self.say(f'{self.name} answers, our trial image, {self.left():.0f} s left')
         watch = asyncio.ensure_future(self.watch())
         chosen = self.options.steps
-        # quiet: the Alone voice stream after two DSP starts and stops (on 207 the first voice open came right after the stop)
+        # capture0 after the first ladder, capture after the second (DSP_STEPS): the microphones through the running DSP at 0x0b, then under the HiFi4's vote for 0x13;
+        # quiet: the phone-style voice open after two DSP starts
+        # and stops, which does not use the ladder's DSP (on 207 the first voice open came right after the stop)
         if not chosen and self.dsp_trial: chosen = ('log', *DSP_STEPS, 'battery', 'link', 'picture', 'quiet', *DSP_LAST)
         dsp = (self.options.meant or {}).get('dsp')
         if not chosen and dsp: chosen = ('log', 'bth', 'd3')        # 'bth' runs only where the image has the core (has_bth)
@@ -1157,7 +1288,7 @@ def meant(path):
         with zipfile.ZipFile(path) as package: data = package.read(next(n for n in package.namelist() if n.rsplit('/', 1)[-1] == 'nuttx_ap.bin'))
     text = pack_ota.image_profile(data)
     return dict(name=OURS + text['BUILD'] if 'BUILD' in text else None, profile=text.get('PROFILE'), source=text.get('SOURCE'), sleep=text.get('SLEEP'),
-                sha256=hashlib.sha256(data).hexdigest(), package_sha256=packed,
+                sha256=hashlib.sha256(data).hexdigest(), package_sha256=packed, lens=int(text['LENS']) if text.get('LENS', '').isdigit() else None,
                 **{key.lower(): True for key in ('DSP', 'DSP_TRIAL', 'BTH') if text.get(key) == '1'})
 
 

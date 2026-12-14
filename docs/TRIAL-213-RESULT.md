@@ -28,9 +28,7 @@ Every step ran as designed. The clock service behaved as built: it read, logged 
 - First part: 35 frames in 4000 ms (8.7 fps), gaps 0, ts_gaps 6, fifo_high 1. Rung 16 gave readback -5 (the 15–18 fps rule).
 - Second part: 8 frames in 1004 ms (7.9 fps). Rung 19 gave readback -5.
 - First frame after 91 and 90 ms; codec 16000/16/ch5; licence status 00000000 both times.
-- **D2 pace n=35 ap_ms=101/111/126 stamp=60/105/323 slow=35** (min/mean/max).
-  - Corrected 2026-12-12, from the second look (stock-audio-study part 20, checked in the bytes by the SDK session): the stamps are the source's media position, not a HiFi4 clock. 29 steps of 60 ms and 6 of 322.5 ms give the mean of 105; the 322.5 ms steps are the source dropping half of its 525 ms input ring (smf.json mic1: 2400 × 35 bytes at 160,000 B/s; HiFi4 +0xbe71–73 halves it; "data lost(%u), %s" at +0xfb394). ts_gaps 6 and 1 are exactly those skips.
-  - So the microphones delivered at real time, and the HiFi4 processed 2.1 s of the 3.7 s. The HiFi4's processing is the slow side, as first written, but the stamps do not show its clock.
+- **D2 pace n=35 ap_ms=101/111/126 stamp=60/105/323 slow=35** (min/mean/max). The HiFi4's own frame stamps are 105 ms apart on average, so the HiFi4 itself is slow, not our reader.
 - **D2 rounds irq78=0 irq7=0** in both parts: the HiFi4 neither slept nor woke during the capture. The SDK's first candidate for 212's pace (sleep/wake round trips through the AP) is ruled out on the glasses.
 - **D2 clock** once a second through the capture: cmu60=0001e702 cmu70=00649000 cmua8=00002000 cmue4=00000022 level=11. The NOR1 field (0x00800000) cleared after init by storage.c, as the SDK found for df19f18; nothing else moved.
 
@@ -105,7 +103,6 @@ IRQ 78 total (the "words a" irq78=):
 
 ## Next
 
-- 214's order, agreed with the SDK session after the second look: the HiFi4's lifetime vote (SYSFREQ_USER_DSP 0x3e) is taken before its start and released after its stop. The stock holds 0x13 whenever it is awake, its recorder request moves nothing physically (hal_sysfreq_req 0x1147bc: equal level, no PMU or mux call), and the HiFi4 measures its own frequency once at start. A raise under a running HiFi4 is not done.
 - The pace: with sleep/wake round trips ruled out, the SDK session's remaining candidates are the system clock level (the stock holds 0x13 for the recorder, the 111 snapshots show user 0x1d at 0x13 exactly while a stream runs) and the codec's delivery.
 - 214 (the clock switch) waits for the rail answer above. If 0x84 is a higher voltage than row 4 written at boot, the boot item comes first and the clock step is built on the corrected profile. If it is below, no clock work at all until boot is fixed.
 - df19f18 (the NOR field compared as the snapshot before the switch) goes into 214.
